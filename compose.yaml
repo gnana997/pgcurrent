@@ -1,0 +1,36 @@
+# Development database for pgcurrent.
+#   make db-up     start Postgres (seed.sql runs on first start only)
+#   make db-reset  wipe the data volume and re-seed
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: pgcurrent-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+    command:
+      - postgres
+      - -c
+      - wal_level=logical            # required for logical replication
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_slot_wal_keep_size=1GB   # a forgotten slot can't fill the disk
+      - -c
+      - wal_sender_timeout=60s       # Postgres drops us if we stay silent this long
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
