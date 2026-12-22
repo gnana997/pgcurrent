@@ -144,7 +144,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	// clientXLogPos is the position up to which all WAL has been received.
 	clientXLogPos := startLSN
 	nextStatusDeadline := time.Now().Add(interval)
-	relations := newRelationCache()
+	dec := newDecoder()
 
 	for {
 		if !time.Now().Before(nextStatusDeadline) {
@@ -196,7 +196,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				if err != nil {
 					return fmt.Errorf("parse xlogdata: %w", err)
 				}
-				if err := logMessage(logger, relations, xld.WALData); err != nil {
+				if err := logMessage(logger, dec, xld.WALData); err != nil {
 					return err
 				}
 				clientXLogPos = xld.WALStart + pglogrepl.LSN(len(xld.WALData))
@@ -212,8 +212,8 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 }
 
 // logMessage decodes a single pgoutput message and logs its main fields.
-// Relation messages are stored in relations; changes are resolved against it.
-func logMessage(logger *slog.Logger, relations relationCache, walData []byte) error {
+// Relation messages are stored in dec; row data of changes is decoded with it.
+func logMessage(logger *slog.Logger, dec *decoder, walData []byte) error {
 	m, err := pglogrepl.Parse(walData)
 	if err != nil {
 		return fmt.Errorf("parse pgoutput message: %w", err)
@@ -224,7 +224,7 @@ func logMessage(logger *slog.Logger, relations relationCache, walData []byte) er
 		logger.Info("BEGIN", "xid", m.Xid, "finalLSN", m.FinalLSN, "commitTime", m.CommitTime)
 
 	case *pglogrepl.RelationMessage:
-		relations.put(m)
+		dec.relations.put(m)
 		cols := make([]string, len(m.Columns))
 		for i, c := range m.Columns {
 			cols[i] = c.Name
@@ -233,41 +233,41 @@ func logMessage(logger *slog.Logger, relations relationCache, walData []byte) er
 			"columns", cols, "replicaIdentity", string(m.ReplicaIdentity))
 
 	case *pglogrepl.InsertMessage:
-		rel, err := relations.relation(m.RelationID)
+		rel, err := dec.relations.relation(m.RelationID)
 		if err != nil {
 			return fmt.Errorf("insert: %w", err)
 		}
-		row, err := columnValues(rel, m.Tuple)
+		row, err := dec.columnValues(rel, m.Tuple)
 		if err != nil {
 			return fmt.Errorf("insert: %w", err)
 		}
 		logger.Info("INSERT", "table", tableName(rel), "row", row)
 
 	case *pglogrepl.UpdateMessage:
-		rel, err := relations.relation(m.RelationID)
+		rel, err := dec.relations.relation(m.RelationID)
 		if err != nil {
 			return fmt.Errorf("update: %w", err)
 		}
-		row, err := columnValues(rel, m.NewTuple)
+		row, err := dec.columnValues(rel, m.NewTuple)
 		if err != nil {
 			return fmt.Errorf("update: %w", err)
 		}
 		// The old row is sent only when the replica identity columns changed
 		// (key columns only) or the table uses REPLICA IDENTITY FULL.
-		old, err := oldValues(rel, m.OldTupleType, m.OldTuple)
+		old, err := dec.oldValues(rel, m.OldTupleType, m.OldTuple)
 		if err != nil {
 			return fmt.Errorf("update (old row): %w", err)
 		}
 		logger.Info("UPDATE", "table", tableName(rel), "row", row, "old", old)
 
 	case *pglogrepl.DeleteMessage:
-		rel, err := relations.relation(m.RelationID)
+		rel, err := dec.relations.relation(m.RelationID)
 		if err != nil {
 			return fmt.Errorf("delete: %w", err)
 		}
 		// Contains the replica identity columns, or the whole row with
 		// REPLICA IDENTITY FULL.
-		old, err := oldValues(rel, m.OldTupleType, m.OldTuple)
+		old, err := dec.oldValues(rel, m.OldTupleType, m.OldTuple)
 		if err != nil {
 			return fmt.Errorf("delete: %w", err)
 		}
@@ -275,7 +275,7 @@ func logMessage(logger *slog.Logger, relations relationCache, walData []byte) er
 
 	case *pglogrepl.TruncateMessage:
 		for _, id := range m.RelationIDs {
-			rel, err := relations.relation(id)
+			rel, err := dec.relations.relation(id)
 			if err != nil {
 				return fmt.Errorf("truncate: %w", err)
 			}
