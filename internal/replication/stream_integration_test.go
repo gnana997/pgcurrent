@@ -55,7 +55,10 @@ func TestStreamIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	defer func() { _ = db.Close(context.Background()) }()
+	// Cleanups run after the test function returns, in reverse order of
+	// registration: the row is deleted first, then the connection is closed.
+	// (A defer would close the connection before any cleanup could use it.)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
 
 	item := "integration-" + slot
 	if _, err := db.Exec(ctx,
@@ -63,7 +66,9 @@ func TestStreamIntegration(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = db.Exec(context.Background(), `DELETE FROM orders WHERE item = $1`, item)
+		if _, err := db.Exec(context.Background(), `DELETE FROM orders WHERE item = $1`, item); err != nil {
+			t.Errorf("cleanup: delete test row: %v", err)
+		}
 	})
 
 	// The transaction arrives as BEGIN, (RELATION), INSERT, COMMIT.
