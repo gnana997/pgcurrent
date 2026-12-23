@@ -38,6 +38,10 @@ func TestDecodeValue(t *testing.T) {
 	}{
 		{name: "int8", oid: pgtype.Int8OID, text: "900", check: equals(int64(900))},
 		{name: "int4", oid: pgtype.Int4OID, text: "42", check: equals(int32(42))},
+		{name: "int2", oid: pgtype.Int2OID, text: "7", check: equals(int16(7))},
+		{name: "oid", oid: pgtype.OIDOID, text: "26", check: equals(uint32(26))},
+		{name: "float4", oid: pgtype.Float4OID, text: "1.5", check: equals(float32(1.5))},
+		{name: "bytea", oid: pgtype.ByteaOID, text: `\x0102`, check: equals([]byte{1, 2})},
 		{name: "text", oid: pgtype.TextOID, text: "Pen", check: equals("Pen")},
 		{name: "bool", oid: pgtype.BoolOID, text: "t", check: equals(true)},
 		{name: "float8", oid: pgtype.Float8OID, text: "0.1", check: equals(0.1)},
@@ -148,6 +152,58 @@ func TestDecodeValue(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			tt.check(t, got)
+		})
+	}
+}
+
+// TestDecodeValueKeepsText checks that types without a better JSON form are
+// returned as PostgreSQL's text, exactly as sent. Several of them decoded
+// badly through pgtype: macaddr and xml as bytes (base64 in JSON), "char" as
+// a number, ranges and geometric types as Go structs, and inet host
+// addresses with an added prefix length.
+func TestDecodeValueKeepsText(t *testing.T) {
+	t.Parallel()
+
+	const moneyOID = 790 // not defined by pgtype
+
+	tests := []struct {
+		name string
+		oid  uint32
+		text string
+	}{
+		{"text", pgtype.TextOID, "Pen"},
+		{"char(n) keeps its padding", pgtype.BPCharOID, "ab  "},
+		{"uuid", pgtype.UUIDOID, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"},
+		{"date", pgtype.DateOID, "2026-12-23"},
+		{"time", pgtype.TimeOID, "10:00:00.5"},
+		{"timetz", pgtype.TimetzOID, "10:00:00+05:30"},
+		{"inet host has no prefix length", pgtype.InetOID, "10.0.0.1"},
+		{"inet", pgtype.InetOID, "10.0.0.1/8"},
+		{"cidr", pgtype.CIDROID, "10.0.0.0/8"},
+		{"macaddr", pgtype.MacaddrOID, "08:00:2b:01:02:03"},
+		{"macaddr8", pgtype.Macaddr8OID, "08:00:2b:01:02:03:04:05"},
+		{"xml", pgtype.XMLOID, "<a>b</a>"},
+		{`"char"`, pgtype.QCharOID, "a"},
+		{"int4range", pgtype.Int4rangeOID, "[1,5)"},
+		{"tstzrange in UTC, the session time zone", pgtype.TstzrangeOID, `["2026-12-23 10:00:00+00",)`},
+		{"int4multirange", pgtype.Int4multirangeOID, "{[1,5),[7,9)}"},
+		{"point", pgtype.PointOID, "(1,2)"},
+		{"box", pgtype.BoxOID, "(1,2),(0,0)"},
+		{"bit", pgtype.BitOID, "101"},
+		{"varbit", pgtype.VarbitOID, "1011"},
+		{"tsvector", pgtype.TSVectorOID, "'cat':2 'fat':1"},
+		{"xid", pgtype.XIDOID, "758"},
+		{"money", moneyOID, "$1.00"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := newDecoder().decodeValue(tt.oid, []byte(tt.text))
+			if err != nil {
+				t.Fatalf("decodeValue: %v", err)
+			}
+			equals(tt.text)(t, got)
 		})
 	}
 }

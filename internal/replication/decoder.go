@@ -32,30 +32,32 @@ func newDecoder() *decoder {
 }
 
 // decodeValue converts a column value in text format to a Go value based on
-// the column's type OID, e.g. int8 to int64 and numeric to pgtype.Numeric.
+// the column's type OID.
 //
-// json and jsonb values are returned unparsed as json.RawMessage, so their
-// numbers and key order reach clients exactly as Postgres sent them.
+// Only types for which JSON has a better form than PostgreSQL's text are
+// converted:
 //
-// Dates and times become strings, since a time.Time would add a time zone
-// they do not have:
-//
-//   - date and time: PostgreSQL's ISO text, e.g. "2026-12-23", "10:00:00.5"
+//   - bool, int2, int4 and oid: Go booleans and integers
+//   - int8 and numeric: int64 and pgtype.Numeric, written as exact strings
+//     by jsonValue
+//   - float4 and float8: Go floats
+//   - bytea: []byte, which encoding/json writes as base64
+//   - json and jsonb: json.RawMessage, unparsed, so numbers and key order
+//     reach clients exactly as PostgreSQL sent them
+//   - timestamptz: time.Time in UTC (pgtype returns local time)
 //   - timestamp: ISO 8601 without offset, e.g. "2026-12-23T10:00:00.5"
 //   - interval: an ISO 8601 duration, e.g. "P1Y2M3DT4H5M6.5S"
+//   - arrays: []any, nested for multi-dimensional arrays, with each element
+//     decoded as a single value of the element type (see decodeArray)
 //
-// timestamptz stays a time.Time, converted to UTC (pgtype returns local
-// time). Timestamps outside the years 1 to 9999, which RFC 3339 cannot
-// represent, and infinite intervals keep PostgreSQL's text form, e.g.
-// "0044-03-15 10:00:00 BC" and "infinity". UUIDs are returned in their
-// canonical text form instead of [16]byte.
+// Timestamps outside the years 1 to 9999, which RFC 3339 cannot represent,
+// and infinite intervals keep PostgreSQL's text form, e.g.
+// "0044-03-15 10:00:00 BC" and "infinity".
 //
-// Arrays become []any, nested for multi-dimensional arrays, with each
-// element decoded as a single value of the element type (see decodeArray).
-//
-// Types unknown to pgtype, such as enums, domains and extension types whose
-// OIDs are assigned at runtime, are returned as their text representation;
-// for arrays of them, that is the whole array, e.g. "{a,b}".
+// Every other type is returned as PostgreSQL's text form, which is exact and
+// stable: text, uuid, date ("2026-12-23"), time, inet ("10.0.0.1"), ranges
+// ("[1,5)"), enums, and types whose OIDs are assigned at runtime. For arrays
+// of the latter, that is the whole array, e.g. "{a,b}".
 func (d *decoder) decodeValue(oid uint32, data []byte) (any, error) {
 	switch oid {
 	case pgtype.JSONOID, pgtype.JSONBOID:
@@ -63,12 +65,31 @@ func (d *decoder) decodeValue(oid uint32, data []byte) (any, error) {
 		// float64 (losing precision) and reorder keys. data is copied because
 		// the result outlives the caller's buffer.
 		return json.RawMessage(bytes.Clone(data)), nil
-	case pgtype.DateOID, pgtype.TimeOID:
-		// PostgreSQL's ISO text is already the output format, and is exact
-		// for every value, including BC dates, 24:00:00 and infinity.
-		return string(data), nil
-	case pgtype.IntervalOID:
-		// Infinite intervals (PostgreSQL 17+) are not understood by pgtype.
+	case pgtype.BoolOID, pgtype.Int2OID, pgtype.Int4OID, pgtype.Int8OID, pgtype.OIDOID,
+		pgtype.NumericOID, pgtype.Float4OID, pgtype.Float8OID, pgtype.ByteaOID,
+		pgtype.TimestampOID, pgtype.TimestamptzOID, pgtype.IntervalOID:
+		return d.convert(oid, data)
+	}
+
+	// typ.Codec is an interface; for array types the value inside it is a
+	// *pgtype.ArrayCodec, which knows the element type.
+	if typ, ok := d.types.TypeForOID(oid); ok {
+		if ac, isArray := typ.Codec.(*pgtype.ArrayCodec); isArray {
+			values, err := d.decodeArray(oid, ac.ElementType.OID, data)
+			if err != nil {
+				return nil, fmt.Errorf("decode %s: %w", typ.Name, err)
+			}
+			return values, nil
+		}
+	}
+	return string(data), nil
+}
+
+// convert decodes a value of one of the types decodeValue converts, using
+// pgtype, and formats the results that would not encode well as they are.
+func (d *decoder) convert(oid uint32, data []byte) (any, error) {
+	// Infinite intervals (PostgreSQL 17+) are not understood by pgtype.
+	if oid == pgtype.IntervalOID {
 		if s := string(data); s == "infinity" || s == "-infinity" {
 			return s, nil
 		}
@@ -76,35 +97,21 @@ func (d *decoder) decodeValue(oid uint32, data []byte) (any, error) {
 
 	typ, ok := d.types.TypeForOID(oid)
 	if !ok {
-		return string(data), nil
+		return nil, fmt.Errorf("decode OID %d: type not registered", oid) // built-in types always are
 	}
-
-	// typ.Codec is an interface; for array types the value inside it is a
-	// *pgtype.ArrayCodec, which knows the element type.
-	if ac, isArray := typ.Codec.(*pgtype.ArrayCodec); isArray {
-		values, err := d.decodeArray(oid, ac.ElementType.OID, data)
-		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", typ.Name, err)
-		}
-		return values, nil
-	}
-
 	val, err := typ.Codec.DecodeValue(d.types, oid, pgtype.TextFormatCode, data)
 	if err != nil {
 		return nil, fmt.Errorf("decode %s: %w", typ.Name, err)
 	}
 
 	switch v := val.(type) {
-	case time.Time: // timestamp or timestamptz; dates were handled above
+	case time.Time:
 		if oid == pgtype.TimestampOID {
-			val = formatTimestamp(v, data)
-		} else {
-			val = normalizeTimestamptz(v, data)
+			return formatTimestamp(v, data), nil
 		}
+		return normalizeTimestamptz(v, data), nil
 	case pgtype.Interval:
-		val = formatInterval(v)
-	case [16]byte:
-		val = pgtype.UUID{Bytes: v, Valid: true}.String()
+		return formatInterval(v), nil
 	}
 	return val, nil
 }

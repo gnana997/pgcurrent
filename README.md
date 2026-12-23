@@ -119,9 +119,8 @@ JavaScript, where numbers are exact only up to 2^53:
 | `date` | string | `"2026-12-23"` |
 | `time`, `timetz` | string | `"10:00:00.5"`, `"10:00:00+05:30"` |
 | `interval` | string, ISO 8601 duration | `"P1Y2M3DT4H5M6.5S"` |
-| `inet`, `cidr` | string | `"10.0.0.0/8"` |
 | arrays | array, nested for multi-dimensional arrays | `[[1,2],[3,4]]` |
-| enums, domains and other types | string, PostgreSQL's text form | `"shipped"` |
+| all other types | string, PostgreSQL's text form | `"shipped"`, `"10.0.0.1"`, `"[1,5)"` |
 
 - **`bigint` and `numeric` are strings** because a JSON number would lose
   precision in JavaScript (`9007199254740993` parses as `9007199254740992`).
@@ -131,22 +130,19 @@ JavaScript, where numbers are exact only up to 2^53:
 - **Infinite values** of timestamps, dates and intervals are `"infinity"` and
   `"-infinity"`. Dates and timestamps outside the years 1 to 9999, including
   BC dates, keep PostgreSQL's text form, e.g. `"0044-03-15 BC"`.
+- **Other types** (enums, domains, network addresses, ranges, geometric
+  types, `xml` and so on) are written exactly as PostgreSQL prints them.
+  Timestamps inside that text, such as `tstzrange` bounds, are in UTC;
+  `money` follows the server's `lc_monetary` setting.
 - **Array elements** are converted like single values. Custom lower bounds
   (`'[0:1]={7,8}'`) are dropped, since JSON arrays start at 0.
 - `NULL` is `null`, in arrays too.
 
 ### Known limitations
 
-These types are not converted to a stable form yet; their output will change:
-
-- range and multirange types, geometric types other than `point`, `bit`,
-  `varbit` and `tsvector` are written as internal objects, and `tstzrange`
-  bounds are in pgcurrent's local time zone
-- `macaddr` and `xml` are written as base64
-- the single-byte internal `"char"` type (not `char(n)`) is written as a number
-- `inet` host addresses gain a prefix length, e.g. `"10.0.0.1/32"`
-- arrays of enums, domains and other types pgcurrent does not know are written
-  as one string in PostgreSQL's array syntax, e.g. `"{a,b}"`
+- Arrays of enums, domains and extension types are written as one string in
+  PostgreSQL's array syntax, e.g. `"{a,b}"`, because their element type is
+  not known to pgcurrent.
 
 ## How it works
 
@@ -171,5 +167,7 @@ not depend on server, database or role defaults. Other sessions are not
 affected.
 
 ## License
+
+Copyright 2026 The pgcurrent Authors.
 
 pgcurrent is licensed under the [Apache License, Version 2.0](LICENSE).

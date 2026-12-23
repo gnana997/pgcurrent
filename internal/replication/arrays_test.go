@@ -44,6 +44,10 @@ func TestDecodeArray(t *testing.T) {
 			text: `{1.10,NaN}`, want: `["1.10","NaN"]`},
 		{name: "bytea elements are base64", oid: pgtype.ByteaArrayOID,
 			text: `{"\\x0102"}`, want: `["AQI="]`},
+		{name: "macaddr elements are text", oid: pgtype.MacaddrArrayOID,
+			text: `{08:00:2b:01:02:03}`, want: `["08:00:2b:01:02:03"]`},
+		{name: "range elements are text", oid: pgtype.Int4rangeArrayOID,
+			text: `{"[1,5)","[7,9)"}`, want: `["[1,5)","[7,9)"]`},
 		{name: "array of an unknown type stays text", oid: enumOID + 1,
 			text: `{a,b}`, want: `"{a,b}"`},
 	}
