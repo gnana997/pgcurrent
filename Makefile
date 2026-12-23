@@ -1,4 +1,4 @@
-.PHONY: db-up db-down db-reset psql run build test test-integration lint changes
+.PHONY: db-up db-down db-reset psql run build test test-integration bench lint changes
 
 db-up:            ## start Postgres and wait until healthy
 	docker compose up -d --wait
@@ -26,6 +26,11 @@ test:             ## unit tests (integration tests are skipped)
 
 test-integration: db-up  ## all tests, including those that need the dev database
 	PGCURRENT_TEST_DB='$(TEST_DB)' go test -race -count=1 ./...
+
+BENCH ?= .
+
+bench:            ## run benchmarks (BENCH=regex to choose, ARGS="-count 10" to repeat)
+	go test -run '^$$' -bench '$(BENCH)' -benchmem $(ARGS) ./...
 
 lint:
 	go vet ./...

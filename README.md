@@ -34,6 +34,7 @@ Other targets:
 | `make build`    | build `bin/pgcurrent`                         |
 | `make test`     | run unit tests with the race detector         |
 | `make test-integration` | also run integration tests against the development database (`PGCURRENT_TEST_DB`) |
+| `make bench`    | run benchmarks; `BENCH=IndexMatch` picks some, `ARGS="-count 10"` repeats them for `benchstat` |
 | `make lint`     | run `go vet` and `golangci-lint`              |
 
 The development database runs PostgreSQL 17. To use another version, recreate
