@@ -1,0 +1,34 @@
+// Package change defines the row change events that pgcurrent emits.
+package change
+
+// Op is the kind of change an Event describes.
+type Op string
+
+// Kinds of change.
+const (
+	Insert   Op = "insert"
+	Update   Op = "update"
+	Delete   Op = "delete"
+	Truncate Op = "truncate"
+)
+
+// Event is a change to one row, or the truncation of one table.
+//
+// New holds the row after an insert or update. Old holds the previous row's
+// replica identity columns (every column with REPLICA IDENTITY FULL) when
+// Postgres sends them: always for a delete, and for an update only when those
+// columns changed or the table uses REPLICA IDENTITY FULL. Unchanged lists
+// columns whose large (TOASTed) values were not modified by an update and
+// therefore not sent; they are absent from New. A truncate carries only Op,
+// Schema and Table.
+//
+// Values in New and Old are ready for encoding/json: int8 and numeric are
+// strings, and timestamptz values encode as RFC 3339 in UTC.
+type Event struct {
+	Op        Op             `json:"op"`
+	Schema    string         `json:"schema"`
+	Table     string         `json:"table"`
+	New       map[string]any `json:"new,omitempty"`
+	Old       map[string]any `json:"old,omitempty"`
+	Unchanged []string       `json:"unchanged,omitempty"`
+}
