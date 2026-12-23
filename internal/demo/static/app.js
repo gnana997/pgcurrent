@@ -64,10 +64,10 @@ function renderValues(row) {
 function renderEvent(event) {
   const table = event.schema + "." + event.table;
   const li = el("li", "event op-" + event.op);
-  li.dataset.table = table;
+  li.dataset.match = (event.channel + " " + table).toLowerCase();
 
   const head = el("div", "event-head");
-  head.append(el("span", "op", event.op), el("span", "table", table));
+  head.append(el("span", "op", event.op), el("span", "channel", event.channel), el("span", "table", table));
   li.append(head);
 
   if (event.new) li.append(renderValues(event.new));
@@ -102,23 +102,23 @@ function renderTransaction(tx) {
 
   const flow = el("div", "flow");
   const head = el("p", "tx-head");
-  const n = tx.events.length;
-  head.append(el("span", "", "xid " + tx.xid), el("span", "", n === 1 ? "1 change" : n + " changes"));
+  const n = tx.changes.length;
+  head.append(el("span", "", n === 1 ? "1 change" : n + " changes"));
   const events = el("ol", "events");
-  for (const event of tx.events) events.append(renderEvent(event));
+  for (const event of tx.changes) events.append(renderEvent(event));
   flow.append(head, events);
 
   article.append(where, flow);
   return article;
 }
 
-// Hides the events, and the transactions left with none, whose table does not
-// contain the filter text.
+// Hides the changes, and the transactions left with none, whose channel and
+// table do not contain the filter text.
 function applyFilter(article) {
   const filter = filterEl.value.trim().toLowerCase();
   let shown = 0;
   for (const li of article.querySelectorAll(".event")) {
-    li.hidden = filter !== "" && !li.dataset.table.toLowerCase().includes(filter);
+    li.hidden = filter !== "" && !li.dataset.match.includes(filter);
     if (!li.hidden) shown++;
   }
   article.hidden = shown === 0;

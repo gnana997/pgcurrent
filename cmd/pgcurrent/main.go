@@ -1,8 +1,10 @@
-// Command pgcurrent streams committed Postgres transactions to clients as
+// Command pgcurrent streams committed Postgres changes to clients as
 // Server-Sent Events at GET /events, over HTTP or, with -tls-cert and
-// -tls-key, HTTPS. A page at / shows the stream live in a browser. With
-// -stdout, it also writes transactions to standard output as
-// newline-delimited JSON. Logs go to standard error.
+// -tls-key, HTTPS. Clients subscribe to channels, defined in the file given
+// with -config, each a table and the columns clients may see. A page at /
+// shows the stream live in a browser. With -stdout, every transaction is
+// also written to standard output as newline-delimited JSON, unfiltered.
+// Logs go to standard error.
 package main
 
 import (
@@ -21,7 +23,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/gnana997/pgcurrent/internal/change"
+	"github.com/gnana997/pgcurrent/internal/channel"
 	"github.com/gnana997/pgcurrent/internal/demo"
 	"github.com/gnana997/pgcurrent/internal/hub"
 	"github.com/gnana997/pgcurrent/internal/replication"
@@ -50,6 +55,8 @@ func main() {
 		"PEM certificate file (with any intermediates) to serve HTTPS; requires -tls-key")
 	flag.StringVar(&opts.tlsKey, "tls-key", os.Getenv("PGCURRENT_TLS_KEY"),
 		"PEM private key file for -tls-cert")
+	flag.StringVar(&opts.config, "config", os.Getenv("PGCURRENT_CONFIG"), "YAML file defining the channels clients can subscribe to (required)")
+	flag.StringVar(&opts.publication, "publication", "pgcurrent", "publication selecting the tables to stream")
 	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the temporary replication slot")
 	flag.BoolVar(&opts.demo, "demo", true, "serve a page at / that shows the stream live; -demo=false to turn it off")
 	stdout := flag.Bool("stdout", false, "also write each transaction to stdout as one line of JSON")
@@ -78,30 +85,57 @@ func main() {
 
 // options configures run.
 type options struct {
-	dbURL   string
-	addr    string
-	slot    string
-	tlsCert string    // certificate file; HTTPS is served when set
-	tlsKey  string    // private key file for tlsCert
-	demo    bool      // serve the demo page at /
-	stdout  io.Writer // if not nil, each transaction is also written here as one line of JSON
+	dbURL       string
+	addr        string
+	config      string // channel configuration file, loaded by run into channels
+	publication string
+	slot        string
+	tlsCert     string       // certificate file; HTTPS is served when set
+	tlsKey      string       // private key file for tlsCert
+	demo        bool         // serve the demo page at /
+	stdout      io.Writer    // if not nil, each transaction is also written here as one line of JSON
+	channels    *channel.Set // the channels clients can subscribe to
 }
 
-// run listens on opts.addr and serves until ctx is cancelled or something
-// fails. It is separate from main so it can return errors.
+// run loads the configuration, checks it against the database, listens on
+// opts.addr and serves until ctx is cancelled or something fails. It is
+// separate from main so it can return errors.
 func run(ctx context.Context, logger *slog.Logger, opts options) error {
-	// Loading the certificate and listening before anything else reports
-	// a bad certificate or a busy port at once, before connecting to
-	// Postgres.
+	// Loading the configuration and the certificate and listening before
+	// anything else reports a mistake in them or a busy port at once,
+	// before connecting to Postgres.
 	tlsConfig, err := loadTLS(opts.tlsCert, opts.tlsKey)
 	if err != nil {
+		return err
+	}
+	if opts.config == "" {
+		return errors.New("-config is required: a YAML file defining the channels clients can subscribe to")
+	}
+	if opts.channels, err = channel.Load(opts.config); err != nil {
 		return err
 	}
 	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	if err := checkChannels(ctx, opts.dbURL, opts.publication, opts.channels); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("check channels: %w", err)
+	}
 	return serve(ctx, logger, ln, tlsConfig, opts)
+}
+
+// checkChannels verifies the channels against the database, over a
+// connection of its own that is closed before streaming starts.
+func checkChannels(ctx context.Context, dbURL, publication string, channels *channel.Set) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	return channel.Check(ctx, conn, publication, channels)
 }
 
 // loadTLS returns the TLS configuration for serving HTTPS with the given
@@ -138,8 +172,8 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	h := hub.New(subscriberBuffer)
-	hubIn := make(chan *change.Transaction)
+	h := hub.New[*channel.Batch](subscriberBuffer)
+	hubIn := make(chan *channel.Batch)
 	hubDone := make(chan struct{})
 	go func() {
 		h.Run(hubIn)
@@ -147,7 +181,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /events", sse.Handler(logger, h, heartbeat))
+	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, heartbeat))
 	if opts.demo {
 		mux.Handle("GET /", demo.Handler())
 	}
@@ -177,7 +211,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 		}
 	}()
 	base := scheme + "://" + ln.Addr().String()
-	logger.Info("serving events", "url", base+"/events")
+	logger.Info("serving events", "url", base+"/events", "channels", opts.channels.Names())
 	if opts.demo {
 		logger.Info("serving demo page", "url", base+"/")
 	}
@@ -186,7 +220,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	streamErr := make(chan error, 1)
 	go func() {
 		streamErr <- replication.Stream(ctx, logger,
-			replication.Config{DatabaseURL: opts.dbURL, SlotName: opts.slot}, txs)
+			replication.Config{DatabaseURL: opts.dbURL, Publication: opts.publication, SlotName: opts.slot}, txs)
 	}()
 
 	var enc *json.Encoder
@@ -207,7 +241,11 @@ loop:
 					cancel()
 				}
 			}
-			hubIn <- tx // never waits long: the hub does not block on clients
+			// Matching once here, rather than in every client's handler,
+			// also lets transactions that no channel wants skip the hub.
+			if batch := opts.channels.Route(tx); batch != nil {
+				hubIn <- batch // never waits long: the hub does not block on clients
+			}
 		case err := <-serveErr:
 			httpErr = fmt.Errorf("http server: %w", err)
 			cancel()

@@ -1,0 +1,12 @@
+# Channels for the development database (db/seed.sql).
+#
+# A channel is one table and the columns clients may receive. Clients
+# subscribe by name, e.g. /events?channels=order_status, and never see
+# other columns. Every table must be in the publication (-publication).
+channels:
+  orders:
+    table: public.orders
+    columns: [id, user_id, item, status, amount, meta, updated_at]
+  order_status:
+    table: public.orders
+    columns: [id, status, updated_at]

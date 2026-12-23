@@ -24,7 +24,36 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/gnana997/pgcurrent/internal/channel"
 )
+
+// testConfig defines a channel on the development database's orders table.
+const testConfig = `
+channels:
+  orders:
+    table: public.orders
+    columns: [id, item, status]
+`
+
+func testChannels(t *testing.T) *channel.Set {
+	t.Helper()
+	set, err := channel.Parse(strings.NewReader(testConfig))
+	if err != nil {
+		t.Fatalf("parse channels: %v", err)
+	}
+	return set
+}
+
+// writeConfig writes config to a file and returns its path.
+func writeConfig(t *testing.T, config string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pgcurrent.yaml")
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
 
 // silentDB returns the URL of a database that accepts connections but never
 // answers, so that serve can run its HTTP server without Postgres:
@@ -63,10 +92,11 @@ func TestServeDemoPage(t *testing.T) {
 			t.Fatalf("listen: %v", err)
 		}
 		dbURL := silentDB(t)
+		channels := testChannels(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		served := make(chan error, 1)
 		go func() {
-			served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil, options{dbURL: dbURL, demo: tc.demo})
+			served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil, options{channels: channels, dbURL: dbURL, demo: tc.demo})
 		}()
 
 		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + ln.Addr().String() + "/")
@@ -100,9 +130,10 @@ func TestServeReturnsHTTPServerError(t *testing.T) {
 	_ = ln.Close()
 
 	dbURL := silentDB(t)
+	channels := testChannels(t)
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(t.Context(), slog.New(slog.DiscardHandler), ln, nil, options{dbURL: dbURL})
+		served <- serve(t.Context(), slog.New(slog.DiscardHandler), ln, nil, options{channels: channels, dbURL: dbURL})
 	}()
 	select {
 	case err := <-served:
@@ -223,6 +254,61 @@ func TestRunChecksTLSFirst(t *testing.T) {
 	}
 }
 
+// TestRunChecksConfigFirst checks that a missing or invalid configuration is
+// reported at once, before connecting to the database: the database here
+// never answers, so connecting would take until the check's timeout.
+func TestRunChecksConfigFirst(t *testing.T) {
+	t.Parallel()
+
+	dbURL := silentDB(t)
+	for _, tc := range []struct {
+		name, config, want string
+	}{
+		{"no config", "", "-config is required"},
+		{"missing file", filepath.Join(t.TempDir(), "missing.yaml"), "read config"},
+		{"invalid config", writeConfig(t, "channels:\n  a:\n    table: orders\n"), "columns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() {
+				done <- run(t.Context(), slog.New(slog.DiscardHandler), options{
+					dbURL: dbURL, addr: "127.0.0.1:0", config: tc.config,
+				})
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("run returned %v, want an error containing %q", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("run still running after 2s: it did not reject the configuration first")
+			}
+		})
+	}
+}
+
+// TestRunChecksChannelsIntegration checks that run refuses to start when a
+// channel does not match the database. It is skipped unless
+// PGCURRENT_TEST_DB is set.
+func TestRunChecksChannelsIntegration(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+	// The deadline ends run if it starts serving instead of failing.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err := run(ctx, slog.New(slog.DiscardHandler), options{
+		dbURL:       dsn,
+		addr:        "127.0.0.1:0",
+		publication: "pgcurrent",
+		config:      writeConfig(t, "channels:\n  a:\n    table: orders\n    columns: [id, no_such_column]\n"),
+	})
+	if err == nil || !strings.Contains(err.Error(), `check channels: channel "a": column "no_such_column"`) {
+		t.Errorf("run returned %v, want the channel check's error", err)
+	}
+}
+
 // TestServeHTTPS checks that with a TLS configuration, serve streams events
 // over HTTPS, with HTTP/2 offered to clients that support it.
 func TestServeHTTPS(t *testing.T) {
@@ -239,11 +325,12 @@ func TestServeHTTPS(t *testing.T) {
 	}
 
 	dbURL := silentDB(t)
+	channels := testChannels(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, slog.New(slog.DiscardHandler), ln, tlsConfig, options{dbURL: dbURL})
+		served <- serve(ctx, slog.New(slog.DiscardHandler), ln, tlsConfig, options{channels: channels, dbURL: dbURL})
 	}()
 
 	url := "https://" + ln.Addr().String() + "/events"
@@ -312,13 +399,34 @@ func TestServeIntegration(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	suffix := time.Now().UnixNano()
+
+	// A publication of its own, without the status column: if serve
+	// streamed from the default publication instead, status would appear.
+	publication := fmt.Sprintf("pgcurrent_serve_test_%d", suffix)
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := admin.Exec(ctx, "CREATE PUBLICATION "+publication+" FOR TABLE orders (id, user_id, item, amount)"); err != nil {
+		t.Fatalf("create publication: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP PUBLICATION "+publication); err != nil {
+			t.Errorf("drop publication: %v", err)
+		}
+		_ = admin.Close(context.Background())
+	})
+
 	var stdout bytes.Buffer // read only after serve has returned
+	channels := testChannels(t)
 	served := make(chan error, 1)
 	go func() {
 		served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil, options{
-			dbURL:  dsn,
-			slot:   fmt.Sprintf("pgcurrent_test_%d", suffix),
-			stdout: &stdout,
+			channels:    channels,
+			dbURL:       dsn,
+			publication: publication,
+			slot:        fmt.Sprintf("pgcurrent_test_%d", suffix),
+			stdout:      &stdout,
 		})
 	}()
 
@@ -403,5 +511,8 @@ func TestServeIntegration(t *testing.T) {
 
 	if !strings.Contains(stdout.String(), `"item":"`+item+`"`) {
 		t.Errorf("stdout does not contain the row %q:\n%s", item, stdout.String())
+	}
+	if strings.Contains(stdout.String(), `"status"`) {
+		t.Errorf("stdout contains status, which the test's publication leaves out:\n%s", stdout.String())
 	}
 }

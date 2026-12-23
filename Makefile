@@ -14,7 +14,7 @@ psql:             ## open psql as the admin user
 	docker compose exec postgres psql -U postgres -d app
 
 run:              ## serve events on 127.0.0.1:8080 (ARGS="-stdout -v" for more)
-	@go run ./cmd/pgcurrent $(ARGS)
+	@go run ./cmd/pgcurrent -config pgcurrent.yaml $(ARGS)
 
 build:
 	go build -o bin/pgcurrent ./cmd/pgcurrent

@@ -108,7 +108,7 @@ button {
   padding: 0.3rem 0.75rem;
 }
 
-input { width: 13rem; }
+input { width: 15rem; }
 input::placeholder { color: var(--muted); }
 button { cursor: pointer; }
 button:hover { border-color: var(--muted); }
@@ -220,7 +220,8 @@ p.empty { margin-top: 0; margin-bottom: 0.25rem; }
 .op-delete .op { color: var(--delete); }
 .op-truncate .op { color: var(--truncate); }
 
-.table { font-weight: 600; }
+.channel { font-weight: 600; }
+.table { margin-left: 0.75rem; color: var(--muted); }
 
 /* Row values: column names in the interface face, values as data */
 

@@ -8,6 +8,9 @@ import (
 	"github.com/gnana997/pgcurrent/internal/change"
 )
 
+// The tests carry transactions, the values the hub was first built for; the
+// hub itself works with any type.
+
 // recv receives from c, failing the test instead of hanging if nothing
 // arrives and c is not closed within a second.
 func recv(t *testing.T, c <-chan *change.Transaction) (*change.Transaction, bool) {
@@ -66,7 +69,7 @@ func wantClosed(t *testing.T, name string, c <-chan *change.Transaction) {
 
 // start runs h until the returned input channel is closed. The returned
 // channel is closed when Run has returned.
-func start(h *Hub) (chan<- *change.Transaction, <-chan struct{}) {
+func start(h *Hub[*change.Transaction]) (chan<- *change.Transaction, <-chan struct{}) {
 	in := make(chan *change.Transaction)
 	done := make(chan struct{})
 	go func() {
@@ -79,7 +82,7 @@ func start(h *Hub) (chan<- *change.Transaction, <-chan struct{}) {
 func TestSubscribersReceiveTheSameTransactionsInOrder(t *testing.T) {
 	t.Parallel()
 
-	h := New(4)
+	h := New[*change.Transaction](4)
 	a, b := h.Subscribe(), h.Subscribe()
 	tx1, tx2 := &change.Transaction{XID: 1}, &change.Transaction{XID: 2}
 
@@ -88,7 +91,7 @@ func TestSubscribersReceiveTheSameTransactionsInOrder(t *testing.T) {
 	send(t, in, tx2)
 	stop(t, in, done)
 
-	for name, s := range map[string]*Subscription{"a": a, "b": b} {
+	for name, s := range map[string]*Subscription[*change.Transaction]{"a": a, "b": b} {
 		wantTx(t, name, s.C(), tx1)
 		wantTx(t, name, s.C(), tx2)
 		wantClosed(t, name, s.C()) // the hub stopped
@@ -98,7 +101,7 @@ func TestSubscribersReceiveTheSameTransactionsInOrder(t *testing.T) {
 func TestSlowSubscriberIsDroppedWithoutAffectingOthers(t *testing.T) {
 	t.Parallel()
 
-	h := New(1)
+	h := New[*change.Transaction](1)
 	slow, fast := h.Subscribe(), h.Subscribe()
 	tx1, tx2 := &change.Transaction{XID: 1}, &change.Transaction{XID: 2}
 	in, done := start(h)
@@ -126,7 +129,7 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("closes the channel and stops deliveries", func(t *testing.T) {
 		t.Parallel()
 
-		h := New(4)
+		h := New[*change.Transaction](4)
 		gone, stays := h.Subscribe(), h.Subscribe()
 		in, done := start(h)
 
@@ -145,7 +148,7 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("twice", func(t *testing.T) {
 		t.Parallel()
 
-		h := New(4)
+		h := New[*change.Transaction](4)
 		s := h.Subscribe()
 		h.Unsubscribe(s)
 		h.Unsubscribe(s)
@@ -154,7 +157,7 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("after being dropped", func(t *testing.T) {
 		t.Parallel()
 
-		h := New(1)
+		h := New[*change.Transaction](1)
 		s := h.Subscribe()
 		in, done := start(h)
 		send(t, in, &change.Transaction{XID: 1})
@@ -167,7 +170,7 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("after the hub stopped", func(t *testing.T) {
 		t.Parallel()
 
-		h := New(4)
+		h := New[*change.Transaction](4)
 		s := h.Subscribe()
 		in, done := start(h)
 		stop(t, in, done)
@@ -179,7 +182,7 @@ func TestUnsubscribe(t *testing.T) {
 func TestLen(t *testing.T) {
 	t.Parallel()
 
-	h := New(4)
+	h := New[*change.Transaction](4)
 	a := h.Subscribe()
 	h.Subscribe()
 	if got := h.Len(); got != 2 {
@@ -199,7 +202,7 @@ func TestLen(t *testing.T) {
 func TestStoppedHub(t *testing.T) {
 	t.Parallel()
 
-	h := New(4)
+	h := New[*change.Transaction](4)
 	s := h.Subscribe()
 	in, done := start(h)
 	stop(t, in, done)
@@ -215,7 +218,7 @@ func TestStoppedHub(t *testing.T) {
 func TestConcurrentUse(t *testing.T) {
 	t.Parallel()
 
-	h := New(8)
+	h := New[*change.Transaction](8)
 	in, done := start(h)
 
 	var wg sync.WaitGroup
@@ -253,8 +256,8 @@ func TestNewPanicsWithoutBuffer(t *testing.T) {
 
 	defer func() {
 		if recover() == nil {
-			t.Error("New(0) did not panic")
+			t.Error("New[*change.Transaction](0) did not panic")
 		}
 	}()
-	New(0)
+	New[*change.Transaction](0)
 }

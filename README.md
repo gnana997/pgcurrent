@@ -16,7 +16,7 @@ Server-Sent Events, built on PostgreSQL logical replication.
 
 ```bash
 make db-up        # start PostgreSQL 17 with logical replication and sample data
-make run          # serve the stream at http://127.0.0.1:8080/events
+make run          # serve the channels in pgcurrent.yaml at http://127.0.0.1:8080/events
 make changes      # in another terminal: apply sample inserts, updates and deletes
 ```
 
@@ -44,18 +44,20 @@ linters and the full test suite against PostgreSQL 15 to 18.
 ## Usage
 
 ```
-pgcurrent [flags]
+pgcurrent -config pgcurrent.yaml [flags]
 ```
 
 | Flag      | Default | Description |
 |-----------|---------|-------------|
+| `-config` | `$PGCURRENT_CONFIG` | the [channels](#channels) file; required |
 | `-db`     | `$PGCURRENT_DB`, or the development database | PostgreSQL connection URL |
+| `-publication` | `pgcurrent` | publication selecting the tables to stream |
 | `-addr`   | `$PGCURRENT_ADDR`, or `127.0.0.1:8080` | address to serve HTTP on |
 | `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
 | `-tls-cert` | `$PGCURRENT_TLS_CERT` | PEM certificate file, with any intermediate certificates; serves HTTPS when set with `-tls-key` |
 | `-tls-key`  | `$PGCURRENT_TLS_KEY`  | PEM private key file for `-tls-cert` |
 | `-demo`   | on  | serve a page at `/` that shows the stream live; `-demo=false` turns it off |
-| `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)) |
+| `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)), before channel filtering |
 | `-v`      | off | also log keepalives, status updates and client connections |
 
 The server has no authentication yet. It listens on localhost by default;
@@ -77,26 +79,54 @@ pgcurrent -addr :8443 -tls-cert fullchain.pem -tls-key privkey.pem
 When a reverse proxy terminates TLS instead, run pgcurrent without these
 flags and have the proxy pass the stream through without buffering.
 
+## Channels
+
+Clients don't choose tables or columns; they subscribe to channels, which
+the configuration file defines. A channel is one table and the columns
+clients may receive:
+
+```yaml
+channels:
+  orders:
+    table: public.orders      # "orders" alone means public.orders
+    columns: [id, user_id, item, status, amount, updated_at]
+  order_status:
+    table: public.orders
+    columns: [id, status, updated_at]
+```
+
+Several channels can share a table, each with its own columns. Columns must
+be listed: a column added to the table later is never sent until it is
+added here. At startup, pgcurrent checks each channel's table is in the
+publication and each of its columns is published, and refuses to start,
+listing every problem, if not.
+
 ## Streaming events
 
-`GET /events` streams every committed transaction as a
-[Server-Sent Event](https://html.spec.whatwg.org/multipage/server-sent-events.html),
-in commit order:
+`GET /events?channels=orders,order_status` streams the changes on those
+channels as
+[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html),
+in commit order. Without `channels`, the client receives every channel; an
+unknown channel name is answered with `400 Bad Request`.
+
+Each transaction with changes on the client's channels is one event:
 
 ```
 id: 0/19F64B0
-data: {"xid":898,"lsn":"0/19F64B0","commit_time":"2026-12-23T12:15:25.808694Z","events":[...]}
+data: {"lsn":"0/19F64B0","commit_time":"2026-12-23T12:15:25.808694Z","changes":[{"channel":"order_status","op":"update","schema":"public","table":"orders","new":{"id":"2","status":"shipped","updated_at":"2026-12-23T12:15:25.80672Z"}}]}
 
 ```
 
-The event ID is the transaction's `lsn`, and the data is the transaction as
-one line of JSON. In a browser:
+The event ID is the transaction's `lsn`. Each change has the
+[event fields](#output) plus `channel`, and holds only that channel's
+columns; a change on a table with several requested channels appears once
+for each. In a browser:
 
 ```js
-const events = new EventSource("http://127.0.0.1:8080/events");
+const events = new EventSource("http://127.0.0.1:8080/events?channels=order_status");
 events.onmessage = (e) => {
   const tx = JSON.parse(e.data);
-  console.log(tx.lsn, tx.events);
+  for (const change of tx.changes) console.log(change.channel, change.op, change.new);
 };
 ```
 
@@ -109,8 +139,9 @@ resent. When pgcurrent stops, every stream ends.
 
 ## Output
 
-Each transaction, whether sent as an event's data or written to stdout with
-`-stdout`, is one JSON object. Formatted for reading:
+With `-stdout`, each transaction is written as one line of JSON, with every
+change to a published table, before channel filtering. Formatted for
+reading:
 
 ```json
 {
