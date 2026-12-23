@@ -34,9 +34,14 @@ func (b *broadcast[T]) Match(v T, send func(uint64, T)) {
 	}
 }
 
+// txn returns a transaction with ID xid and one change, at position xid.
+func txn(xid int) *change.Transaction {
+	return &change.Transaction{XID: uint32(xid), LSN: change.LSN(xid), Events: []change.Event{{Op: change.Insert}}}
+}
+
 // newHub returns a hub of transactions that broadcasts them.
 func newHub(buffer int) *Hub[*change.Transaction, struct{}] {
-	return New(buffer, newBroadcast[*change.Transaction]())
+	return New(newBroadcast[*change.Transaction](), Config{Buffer: buffer})
 }
 
 // recv receives from c, failing the test instead of hanging if nothing
@@ -112,7 +117,7 @@ func TestSubscribersReceiveTheSameTransactionsInOrder(t *testing.T) {
 
 	h := newHub(4)
 	a, b := h.Subscribe(struct{}{}), h.Subscribe(struct{}{})
-	tx1, tx2 := &change.Transaction{XID: 1}, &change.Transaction{XID: 2}
+	tx1, tx2 := txn(1), txn(2)
 
 	in, done := start(h)
 	send(t, in, tx1)
@@ -131,7 +136,7 @@ func TestSlowSubscriberIsDroppedWithoutAffectingOthers(t *testing.T) {
 
 	h := newHub(1)
 	slow, fast := h.Subscribe(struct{}{}), h.Subscribe(struct{}{})
-	tx1, tx2 := &change.Transaction{XID: 1}, &change.Transaction{XID: 2}
+	tx1, tx2 := txn(1), txn(2)
 	in, done := start(h)
 
 	send(t, in, tx1)
@@ -144,7 +149,7 @@ func TestSlowSubscriberIsDroppedWithoutAffectingOthers(t *testing.T) {
 	wantClosed(t, "slow", slow.C())
 
 	// The drop is final: later transactions still reach the others only.
-	tx3 := &change.Transaction{XID: 3}
+	tx3 := txn(3)
 	send(t, in, tx3)
 	wantTx(t, "fast", fast.C(), tx3)
 
@@ -164,7 +169,7 @@ func TestUnsubscribe(t *testing.T) {
 		h.Unsubscribe(gone)
 		wantClosed(t, "unsubscribed", gone.C())
 
-		tx := &change.Transaction{XID: 1}
+		tx := txn(1)
 		send(t, in, tx)
 		wantTx(t, "other", stays.C(), tx)
 
@@ -188,8 +193,8 @@ func TestUnsubscribe(t *testing.T) {
 		h := newHub(1)
 		s := h.Subscribe(struct{}{})
 		in, done := start(h)
-		send(t, in, &change.Transaction{XID: 1})
-		send(t, in, &change.Transaction{XID: 2}) // buffer full: s is dropped
+		send(t, in, txn(1))
+		send(t, in, txn(2)) // buffer full: s is dropped
 		stop(t, in, done)
 
 		h.Unsubscribe(s)
@@ -263,7 +268,7 @@ func TestConcurrentUse(t *testing.T) {
 	}
 
 	for i := range 1000 {
-		send(t, in, &change.Transaction{XID: uint32(i)})
+		send(t, in, txn(i))
 	}
 	stop(t, in, done)
 	// Every subscriber finishes: Run closed the channels still open.
@@ -279,16 +284,26 @@ func TestConcurrentUse(t *testing.T) {
 	}
 }
 
-func TestNewPanicsWithoutBuffer(t *testing.T) {
+func TestNewPanicsOnInvalidConfig(t *testing.T) {
 	t.Parallel()
 
-	defer func() {
-		if recover() == nil {
-			t.Error("New(0, newBroadcast[*change.Transaction]()) did not panic")
-		}
-	}()
-	New(0, newBroadcast[*change.Transaction]())
+	for _, cfg := range []Config{{}, {Buffer: 1, Retain: -1}, {Buffer: 1, RetainFor: -time.Second}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("New with %+v did not panic", cfg)
+				}
+			}()
+			New(newBroadcast[*change.Transaction](), cfg)
+		}()
+	}
 }
+
+// num is a number used as a hub value: its own position.
+type num int
+
+func (n num) Position() uint64 { return uint64(n) }
+func (n num) Progress() bool   { return false }
 
 // wantOdd is an Index whose subscribers want either odd or even numbers,
 // and receive them multiplied by their own factor.
@@ -304,10 +319,10 @@ type oddWant struct {
 
 func (x *wantOdd) Add(id uint64, w oddWant) { x.odd[id], x.factor[id] = w.odd, w.factor }
 func (x *wantOdd) Remove(id uint64)         { delete(x.odd, id); delete(x.factor, id) }
-func (x *wantOdd) Match(v int, send func(uint64, int)) {
+func (x *wantOdd) Match(v num, send func(uint64, num)) {
 	for id, odd := range x.odd {
 		if (v%2 == 1) == odd {
-			send(id, v*x.factor[id])
+			send(id, v*num(x.factor[id]))
 		}
 	}
 }
@@ -315,27 +330,27 @@ func (x *wantOdd) Match(v int, send func(uint64, int)) {
 func TestIndexDecidesDelivery(t *testing.T) {
 	t.Parallel()
 
-	h := New(4, &wantOdd{odd: map[uint64]bool{}, factor: map[uint64]int{}})
+	h := New(&wantOdd{odd: map[uint64]bool{}, factor: map[uint64]int{}}, Config{Buffer: 4})
 	odd := h.Subscribe(oddWant{odd: true, factor: 10})
 	even := h.Subscribe(oddWant{odd: false, factor: 100})
-	in := make(chan int)
+	in := make(chan num)
 	done := make(chan struct{})
 	go func() { h.Run(in); close(done) }()
 
 	for v := range 4 {
-		in <- v
+		in <- num(v)
 	}
 	close(in)
 	<-done
 
 	for name, c := range map[string]struct {
-		got  <-chan int
-		want []int
+		got  <-chan num
+		want []num
 	}{
-		"odd":  {odd.C(), []int{10, 30}},
-		"even": {even.C(), []int{0, 200}},
+		"odd":  {odd.C(), []num{10, 30}},
+		"even": {even.C(), []num{0, 200}},
 	} {
-		var got []int
+		var got []num
 		for v := range c.got { // closed when the hub stopped
 			got = append(got, v)
 		}
@@ -351,16 +366,16 @@ func TestDroppedSubscriberLeavesIndex(t *testing.T) {
 	t.Parallel()
 
 	index := newBroadcast[*change.Transaction]()
-	h := New(1, index)
+	h := New(index, Config{Buffer: 1})
 	slow := h.Subscribe(struct{}{})
 	left := h.Subscribe(struct{}{})
 	stays := h.Subscribe(struct{}{})
 	h.Unsubscribe(left)
 
 	in, done := start(h)
-	send(t, in, &change.Transaction{XID: 1})
+	send(t, in, txn(1))
 	recv(t, stays.C())
-	send(t, in, &change.Transaction{XID: 2}) // slow's buffer is full: dropped
+	send(t, in, txn(2)) // slow's buffer is full: dropped
 	recv(t, stays.C())
 
 	// The hub calls the index with its lock held; read it the same way.

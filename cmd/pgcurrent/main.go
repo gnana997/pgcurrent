@@ -43,6 +43,10 @@ const (
 	// subscriberBuffer is how many transactions a client may fall behind
 	// before it is disconnected. Its browser then reconnects.
 	subscriberBuffer = 64
+	// retainTransactions and retainFor bound the latest transactions kept
+	// for clients that reconnect.
+	retainTransactions = 10000
+	retainFor          = 5 * time.Minute
 	// heartbeat is how long a stream may stay silent before a comment is
 	// sent; proxies often close connections idle for 60 seconds.
 	heartbeat = 15 * time.Second
@@ -221,7 +225,11 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	defer pool.Close()
 	snapshots := snapshot.NewReader(pool, opts.channels)
 
-	h := hub.New(subscriberBuffer, channel.NewIndex(opts.channels))
+	h := hub.New(channel.NewIndex(opts.channels), hub.Config{
+		Buffer:    subscriberBuffer,
+		Retain:    retainTransactions,
+		RetainFor: retainFor,
+	})
 	hubIn := make(chan *channel.Batch)
 	hubDone := make(chan struct{})
 	go func() {
@@ -285,17 +293,20 @@ loop:
 			if !ok {
 				break loop // Stream has returned
 			}
-			if enc != nil && writeErr == nil {
+			if enc != nil && writeErr == nil && !tx.Progress() {
 				if err := enc.Encode(tx); err != nil {
 					writeErr = fmt.Errorf("write transaction: %w", err)
 					cancel()
 				}
 			}
 			// Matching once here, rather than in every client's handler,
-			// also lets transactions that no channel wants skip the hub.
-			if batch := opts.channels.Route(tx); batch != nil {
-				hubIn <- batch // never waits long: the hub does not block on clients
+			// also lets transactions that no channel wants skip the hub;
+			// it still learns of their position.
+			batch := opts.channels.Route(tx)
+			if batch == nil {
+				batch = &channel.Batch{LSN: tx.LSN}
 			}
+			hubIn <- batch // never waits long: the hub does not block on clients
 		case err := <-serveErr:
 			httpErr = fmt.Errorf("http server: %w", err)
 			cancel()

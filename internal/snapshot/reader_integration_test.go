@@ -100,7 +100,10 @@ channels:
 			t.Fatalf("insert: %v", err)
 		}
 		select {
-		case streamed = <-txs:
+		case tx := <-txs:
+			if !tx.Progress() {
+				streamed = tx
+			}
 		case <-time.After(300 * time.Millisecond): // the slot was not ready
 		case <-deadline:
 			t.Fatal("nothing streamed within 15s")

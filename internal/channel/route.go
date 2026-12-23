@@ -8,12 +8,21 @@ import (
 )
 
 // Batch is a committed transaction's changes, matched to channels.
+//
+// A Batch without changes marks progress instead, as a change.Transaction
+// without events does.
 type Batch struct {
 	XID        uint32     // the transaction's ID, as the replication stream reports it
 	LSN        change.LSN // the commit record's position
 	CommitTime time.Time
 	Changes    []Change // in commit order
 }
+
+// Position returns the position of the transaction's commit record.
+func (b *Batch) Position() uint64 { return uint64(b.LSN) }
+
+// Progress reports whether b only marks progress.
+func (b *Batch) Progress() bool { return len(b.Changes) == 0 }
 
 // Change is one change as a channel delivers it to clients.
 type Change struct {

@@ -140,7 +140,9 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 }
 
 // receiveLoop reads messages until ctx is cancelled or an error occurs, and
-// sends each completed transaction to out.
+// sends each completed transaction to out. It also sends progress marks
+// (transactions without events): one at startLSN, and one whenever its
+// position moves on without a transaction, as after a keepalive.
 //
 // ReceiveMessage blocks until the server sends something, which on an idle
 // database can take longer than wal_sender_timeout. Each receive therefore
@@ -172,6 +174,21 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 		logger.Debug("sent status update", "received", received, "delivered", delivered)
 		nextStatusDeadline = time.Now().Add(interval)
 		return nil
+	}
+
+	// sent is the position of the last transaction or mark sent to out.
+	var sent pglogrepl.LSN
+	// markProgress sends a mark if delivered has moved past sent: every
+	// transaction whose commit record is before delivered has been sent.
+	markProgress := func() error {
+		if delivered == 0 || delivered-1 <= sent {
+			return nil
+		}
+		sent = delivered - 1
+		return deliver(ctx, out, &change.Transaction{LSN: change.LSN(sent)}, interval, sendStatus)
+	}
+	if err := markProgress(); err != nil {
+		return err
 	}
 
 	for {
@@ -212,6 +229,9 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				logger.Debug("keepalive", "serverWALEnd", ka.ServerWALEnd, "replyRequested", ka.ReplyRequested)
 				delivered = confirmedAfterKeepalive(delivered, ka.ServerWALEnd, asm.inTransaction())
 				received = max(received, delivered)
+				if err := markProgress(); err != nil {
+					return err
+				}
 				if ka.ReplyRequested {
 					// Force a status update on the next iteration.
 					nextStatusDeadline = time.Time{}
@@ -232,11 +252,17 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 					if err := deliver(ctx, out, tx, interval, sendStatus); err != nil {
 						return err
 					}
+					sent = pglogrepl.LSN(tx.LSN)
 				}
 				// Also reached for empty transactions: nothing to deliver,
 				// but their WAL is no longer needed.
 				if end != 0 {
 					delivered = end
+					if tx == nil {
+						if err := markProgress(); err != nil {
+							return err
+						}
+					}
 				}
 
 			default:

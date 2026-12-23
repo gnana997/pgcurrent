@@ -1,8 +1,24 @@
 // Package hub delivers values to any number of subscribers, each receiving
-// what an Index decides is for it.
+// what an Index decides is for it, and keeps the latest values for those
+// that join late or come back.
 package hub
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+// A Value is what a hub delivers: values of a stream, such as committed
+// transactions, which reach the hub in increasing position order.
+type Value interface {
+	// Position is the value's position in the stream.
+	Position() uint64
+	// Progress reports whether the value only marks progress: every value
+	// at or before its position has been sent. A hub delivers and keeps
+	// no such marks, but they move its position on.
+	Progress() bool
+}
 
 // An Index decides which subscribers receive each value. Each subscriber is
 // added with what it wants, of type W, under an ID the hub chooses.
@@ -22,13 +38,34 @@ type Index[T, W any] interface {
 // Hub delivers values of type T to subscribers that each want something of
 // type W. A subscriber that falls more than its buffer behind is dropped
 // rather than slowing down the others.
-type Hub[T, W any] struct {
+//
+// A hub also keeps the latest values, so that a subscriber can start from
+// a position before the present (see SubscribeAfter).
+type Hub[T Value, W any] struct {
 	mu     sync.Mutex
 	index  Index[T, W]
 	subs   map[uint64]*Subscription[T] // open subscriptions; a channel is closed only when its entry is removed
 	nextID uint64
 	buffer int  // capacity of each subscriber's channel
 	closed bool // set when Run returns; Subscribe then returns a closed subscription
+
+	ring    *ring[T]
+	now     func() time.Time
+	started bool   // set by the first value
+	start   uint64 // every value after this position is kept
+	head    uint64 // the position of the latest value
+}
+
+// Config configures a hub.
+type Config struct {
+	// Buffer is how many values each subscriber may fall behind before it
+	// is dropped. It must be at least 1: with no buffer, a subscriber not
+	// already waiting would be dropped on every value.
+	Buffer int
+	// Retain is how many of the latest values to keep; 0 keeps none.
+	Retain int
+	// RetainFor also drops kept values older than this; 0 means no limit.
+	RetainFor time.Duration
 }
 
 // Subscription receives values from a Hub.
@@ -43,21 +80,21 @@ func (s *Subscription[T]) C() <-chan T {
 	return s.c
 }
 
-// New returns a hub that delivers values as index decides, and whose
-// subscribers can each fall up to buffer values behind before they are
-// dropped. It panics if buffer is less than 1: with no buffer, a subscriber
-// not already waiting would be dropped on every value.
+// New returns a hub that delivers values as index decides, configured by
+// cfg. It panics if cfg is invalid.
 //
-// T and W are inferred from index's methods, so New(64, index) needs no
+// T and W are inferred from index's methods, so New(index, cfg) needs no
 // type arguments.
-func New[T, W any](buffer int, index Index[T, W]) *Hub[T, W] {
-	if buffer < 1 {
-		panic("hub: buffer must be at least 1")
+func New[T Value, W any](index Index[T, W], cfg Config) *Hub[T, W] {
+	if cfg.Buffer < 1 || cfg.Retain < 0 || cfg.RetainFor < 0 {
+		panic(fmt.Sprintf("hub: invalid configuration %+v", cfg))
 	}
 	return &Hub[T, W]{
 		index:  index,
 		subs:   make(map[uint64]*Subscription[T]),
-		buffer: buffer,
+		buffer: cfg.Buffer,
+		ring:   newRing[T](cfg.Retain, cfg.RetainFor),
+		now:    time.Now,
 	}
 }
 
@@ -66,7 +103,31 @@ func New[T, W any](buffer int, index Index[T, W]) *Hub[T, W] {
 func (h *Hub[T, W]) Subscribe(want W) *Subscription[T] {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.subscribe(want)
+}
 
+// SubscribeAfter registers a new subscriber that wants want, as Subscribe
+// does, and also returns the values kept with a position after after, as
+// Run received them: not matched for the subscriber. Together with what
+// arrives on the subscription, they follow on from after without a gap or
+// an overlap.
+//
+// covered reports whether the values returned are all of those after
+// after: the hub has kept every value since then, and after is not beyond
+// its latest position. If not, the values returned are still every value
+// kept after after.
+func (h *Hub[T, W]) SubscribeAfter(want W, after uint64) (s *Subscription[T], missed []T, covered bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s = h.subscribe(want)
+	if h.closed {
+		return s, nil, false
+	}
+	return s, h.ring.after(after), h.started && h.start <= after && after <= h.head
+}
+
+// subscribe is Subscribe. h.mu must be held.
+func (h *Hub[T, W]) subscribe(want W) *Subscription[T] {
 	h.nextID++
 	s := &Subscription[T]{id: h.nextID, c: make(chan T, h.buffer)}
 	if h.closed {
@@ -93,13 +154,14 @@ func (h *Hub[T, W]) Len() int {
 	return len(h.subs)
 }
 
-// Run delivers every value from in until in is closed, then closes all
-// subscriptions. Values are shared, not copied: if T is a pointer, what it
-// points to must not be modified after it is sent on in, or by the index.
+// Run delivers and keeps every value from in until in is closed, then
+// closes all subscriptions. Values are shared, not copied: if T is a
+// pointer, what it points to must not be modified after it is sent on in,
+// or by the index.
 func (h *Hub[T, W]) Run(in <-chan T) {
 	for v := range in {
 		h.mu.Lock()
-		h.index.Match(v, h.send)
+		h.receive(v)
 		h.mu.Unlock()
 	}
 
@@ -109,6 +171,23 @@ func (h *Hub[T, W]) Run(in <-chan T) {
 	for id := range h.subs {
 		h.remove(id)
 	}
+}
+
+// receive keeps v and delivers it. h.mu must be held.
+func (h *Hub[T, W]) receive(v T) {
+	pos := v.Position()
+	if !h.started {
+		// Values before the first were never received.
+		h.started, h.start = true, pos
+	}
+	h.head = pos
+	if v.Progress() {
+		return
+	}
+	if dropped, ok := h.ring.push(v, h.now()); ok {
+		h.start = dropped
+	}
+	h.index.Match(v, h.send)
 }
 
 // send delivers v to subscriber id without waiting: a subscriber whose

@@ -205,7 +205,7 @@ func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 
 	channels := parseChannels(t)
 	f := &fixture{
-		hub:      hub.New(8, channel.NewIndex(channels)),
+		hub:      hub.New(channel.NewIndex(channels), hub.Config{Buffer: 8}),
 		channels: channels,
 		in:       make(chan *channel.Batch),
 		handled:  make(chan struct{}),

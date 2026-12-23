@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,12 +175,37 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 	}()
 	// Other activity on the database may still produce transactions; keep
 	// receiving so Stream never waits on this test. The loop ends when
-	// Stream closes txs.
+	// Stream closes txs. Positions must only increase, starting with a
+	// progress mark.
+	var mu sync.Mutex
+	var first, lastMark change.LSN
 	go func() {
-		for range txs {
+		var last *change.Transaction
+		for tx := range txs {
+			if last == nil && !tx.Progress() {
+				t.Errorf("first value is transaction %d, want a progress mark", tx.XID)
+			}
+			if last != nil && tx.LSN <= last.LSN {
+				t.Errorf("position %s after %s, want increasing positions", tx.LSN, last.LSN)
+			}
+			last = tx
+			if tx.Progress() {
+				mu.Lock()
+				if first == 0 {
+					first = tx.LSN
+				}
+				lastMark = tx.LSN
+				mu.Unlock()
+			}
 		}
 	}()
 	logs.waitFor(t, "streaming started", 10*time.Second)
+	// The stream starts with a mark, before anything is written.
+	waitUntil(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return first != 0
+	}, "no progress mark when streaming started")
 
 	if _, err := db.Exec(ctx, "INSERT INTO "+table+" SELECT generate_series(1, 1000)"); err != nil {
 		t.Fatalf("insert: %v", err)
@@ -200,6 +226,28 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 			written, slot).Scan(&confirmed)
 		return err == nil && confirmed
 	}, "slot %q did not confirm unpublished WAL up to %s", slot, written)
+
+	// So that clients can tell they missed nothing, the stream also
+	// reports this progress, with a mark just before the confirmed position.
+	var want change.LSN
+	if err := want.UnmarshalText([]byte(written)); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly before: a transaction could commit at the confirmed position.
+	waitUntil(t, 10*time.Second, func() bool {
+		var confirmed string
+		if err := db.QueryRow(context.Background(),
+			"SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1", slot).Scan(&confirmed); err != nil {
+			return false
+		}
+		var c change.LSN
+		if err := c.UnmarshalText([]byte(confirmed)); err != nil {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return lastMark >= want-1 && lastMark == c-1
+	}, "no progress mark at %s or later, just before the confirmed position", want-1)
 
 	cancel()
 	select {

@@ -40,9 +40,19 @@ type Event struct {
 
 // Transaction is the changes of one committed transaction, in the order they
 // were made.
+//
+// A Transaction without events marks progress instead: every transaction
+// whose commit record is at or before LSN has been sent. Only XID 0 and LSN
+// are set.
 type Transaction struct {
 	XID        uint32    `json:"xid"`
 	LSN        LSN       `json:"lsn"` // the commit record's position
 	CommitTime time.Time `json:"commit_time"`
 	Events     []Event   `json:"events"`
 }
+
+// Position returns the position of the transaction's commit record.
+func (tx *Transaction) Position() uint64 { return uint64(tx.LSN) }
+
+// Progress reports whether tx only marks progress.
+func (tx *Transaction) Progress() bool { return len(tx.Events) == 0 }
