@@ -64,6 +64,13 @@ func (h *Hub) Unsubscribe(s *Subscription) {
 	h.remove(s)
 }
 
+// Len returns the number of subscribers.
+func (h *Hub) Len() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs)
+}
+
 // Run broadcasts every transaction from in until in is closed, then closes
 // all subscriptions. Transactions are shared, not copied: they must not be
 // modified after they are sent on in.

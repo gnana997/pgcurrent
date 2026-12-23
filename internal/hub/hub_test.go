@@ -176,6 +176,26 @@ func TestUnsubscribe(t *testing.T) {
 	})
 }
 
+func TestLen(t *testing.T) {
+	t.Parallel()
+
+	h := New(4)
+	a := h.Subscribe()
+	h.Subscribe()
+	if got := h.Len(); got != 2 {
+		t.Errorf("Len = %d after two subscribers, want 2", got)
+	}
+	h.Unsubscribe(a)
+	if got := h.Len(); got != 1 {
+		t.Errorf("Len = %d after one unsubscribed, want 1", got)
+	}
+	in, done := start(h)
+	stop(t, in, done)
+	if got := h.Len(); got != 0 {
+		t.Errorf("Len = %d after the hub stopped, want 0", got)
+	}
+}
+
 func TestStoppedHub(t *testing.T) {
 	t.Parallel()
 

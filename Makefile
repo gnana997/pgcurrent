@@ -13,7 +13,7 @@ db-reset:         ## wipe data and re-run db/seed.sql
 psql:             ## open psql as the admin user
 	docker compose exec postgres psql -U postgres -d app
 
-run:              ## run pgcurrent (ARGS=-v for keepalive logs)
+run:              ## serve events on 127.0.0.1:8080 (ARGS="-stdout -v" for more)
 	@go run ./cmd/pgcurrent $(ARGS)
 
 build:

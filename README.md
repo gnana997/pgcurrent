@@ -16,10 +16,12 @@ Server-Sent Events, built on PostgreSQL logical replication.
 
 ```bash
 make db-up        # start PostgreSQL 17 with logical replication and sample data
-make run          # run pgcurrent (ARGS=-v also logs keepalives and status updates)
-                  # each committed transaction is one JSON line on stdout; logs go to stderr
+make run          # serve the stream at http://127.0.0.1:8080/events
 make changes      # in another terminal: apply sample inserts, updates and deletes
 ```
+
+Watch the stream with `curl -N http://127.0.0.1:8080/events`, or pass flags
+with `ARGS`, e.g. `make run ARGS="-stdout -v"`. Logs go to stderr.
 
 Other targets:
 
@@ -38,11 +40,57 @@ it with `POSTGRES_VERSION`, e.g. `POSTGRES_VERSION=16 make db-reset`; for 18
 and later also set `POSTGRES_DATA_MOUNT=/var/lib/postgresql`. CI runs the
 linters and the full test suite against PostgreSQL 15 to 18.
 
+## Usage
+
+```
+pgcurrent [flags]
+```
+
+| Flag      | Default | Description |
+|-----------|---------|-------------|
+| `-db`     | `$PGCURRENT_DB`, or the development database | PostgreSQL connection URL |
+| `-addr`   | `$PGCURRENT_ADDR`, or `127.0.0.1:8080` | address to serve HTTP on |
+| `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
+| `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)) |
+| `-v`      | off | also log keepalives, status updates and client connections |
+
+The HTTP server has no authentication or TLS yet. It listens on localhost by
+default; put a reverse proxy in front of it before exposing it.
+
+## Streaming events
+
+`GET /events` streams every committed transaction as a
+[Server-Sent Event](https://html.spec.whatwg.org/multipage/server-sent-events.html),
+in commit order:
+
+```
+id: 0/19F64B0
+data: {"xid":898,"lsn":"0/19F64B0","commit_time":"2026-12-23T12:15:25.808694Z","events":[...]}
+
+```
+
+The event ID is the transaction's `lsn`, and the data is the transaction as
+one line of JSON. In a browser:
+
+```js
+const events = new EventSource("http://127.0.0.1:8080/events");
+events.onmessage = (e) => {
+  const tx = JSON.parse(e.data);
+  console.log(tx.lsn, tx.events);
+};
+```
+
+A client receives the transactions committed after it connects. When a stream
+is quiet, a `: ping` comment is sent every 15 seconds so that proxies keep the
+connection open; `EventSource` ignores comments. A client that falls 64
+transactions behind is disconnected, and `EventSource` reconnects
+automatically, but transactions committed while it was disconnected are not
+resent. When pgcurrent stops, every stream ends.
+
 ## Output
 
-Each committed transaction is written to stdout as one line of JSON
-([NDJSON](https://github.com/ndjson/ndjson-spec)), in commit order. Formatted
-for reading:
+Each transaction, whether sent as an event's data or written to stdout with
+`-stdout`, is one JSON object. Formatted for reading:
 
 ```json
 {
