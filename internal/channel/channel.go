@@ -1,35 +1,55 @@
 // Package channel defines channels: named views of one table that clients
-// subscribe to. The server defines every channel, choosing its table and
-// the columns clients may see; clients only choose channels by name.
+// subscribe to. The server defines every channel, choosing its table, the
+// columns clients may see and, with a filter, which rows each client may
+// see; clients only choose channels by name, and filter values within what
+// their claims allow.
 package channel
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"go.yaml.in/yaml/v3"
-
-	"github.com/gnana997/pgcurrent/internal/change"
 )
 
-// Channel is one table's changes, limited to some of its columns.
+// Channel is one table's changes, limited to some of its columns and, with
+// filters, to some of its rows.
 type Channel struct {
 	Name    string
 	Schema  string
 	Table   string
 	Columns []string // in configuration order
+	// Filters limit the rows each client receives: a row must have, in
+	// every filter column, one of the values the client is allowed. They
+	// are sorted by column, and nil for a channel without a filter.
+	Filters []Filter
 	// PK is the table's primary key columns, which identify rows in
-	// events. It is nil until set with Set.WithKeys.
+	// events. It is nil until set with Set.WithTables.
 	PK []string
 
 	columns map[string]bool // Columns, for lookups
+}
+
+// Filter is one filter column of a channel, and where a client's allowed
+// values for it come from: a claim, or a query parameter checked against a
+// claim.
+type Filter struct {
+	Column string
+	// Claim names the claim holding the value, or list of values, a client
+	// is allowed. It is empty if Param is set.
+	Claim string
+	// Param names the query parameter in which a client chooses values,
+	// each of which must be in the list in AllowedClaim.
+	Param        string
+	AllowedClaim string
+
+	kind valueKind // how the column's values compare; set by Set.WithTables
 }
 
 // QualifiedTable returns the channel's table as schema.table.
@@ -38,8 +58,9 @@ func (c *Channel) QualifiedTable() string {
 }
 
 // Set is the configured channels. It is not modified after it is created,
-// so it is safe for concurrent use. Parse returns a set without primary
-// keys; WithKeys returns a copy with them, which Route needs.
+// so it is safe for concurrent use. Parse returns a set without what the
+// database says about its tables; WithTables returns a copy with it, which
+// Route, Request and NewIndex need.
 type Set struct {
 	byName  map[string]*Channel
 	byTable map[string][]*Channel // by QualifiedTable, each list sorted by name
@@ -52,12 +73,23 @@ type config struct {
 }
 
 type channelConfig struct {
-	Table   string   `yaml:"table"`
-	Columns []string `yaml:"columns"`
+	Table   string                  `yaml:"table"`
+	Columns []string                `yaml:"columns"`
+	Filter  map[string]filterConfig `yaml:"filter"` // by column
 }
 
-// nameRe limits channel names to characters that need no escaping in a URL
-// query or a log line.
+type filterConfig struct {
+	Claim        string `yaml:"claim"`
+	Param        string `yaml:"param"`
+	AllowedClaim string `yaml:"allowed_claim"`
+}
+
+// channelsParam is the query parameter that lists a client's channels, so
+// no filter may use it.
+const channelsParam = "channels"
+
+// nameRe limits channel and parameter names to characters that need no
+// escaping in a URL query or a log line.
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // Load reads the channels from the YAML file at path.
@@ -80,8 +112,20 @@ func Load(path string) (*Set, error) {
 //	  orders:
 //	    table: public.orders
 //	    columns: [id, status, amount]
+//	  my_orders:
+//	    table: public.orders
+//	    columns: [id, status, amount]
+//	    filter:
+//	      user_id: { claim: sub }
+//	  store_orders:
+//	    table: public.orders
+//	    columns: [id, status]
+//	    filter:
+//	      store_id: { param: store, allowed_claim: stores }
 //
-// A table without a schema is in "public". Unknown keys are rejected, so a
+// A table without a schema is in "public". A filter column's values come
+// from a claim, or from a query parameter whose values must be in a claim's
+// list. Unknown keys are rejected, so a
 // misspelled setting is reported rather than ignored. Every problem found
 // is reported, not only the first.
 func Parse(r io.Reader) (*Set, error) {
@@ -152,7 +196,31 @@ func newChannel(name string, cc channelConfig) (*Channel, error) {
 		}
 		c.columns[col] = true
 	}
+	for _, col := range slices.Sorted(maps.Keys(cc.Filter)) {
+		f, err := newFilter(col, cc.Filter[col])
+		if err != nil {
+			return nil, fmt.Errorf("channel %q: %w", name, err)
+		}
+		c.Filters = append(c.Filters, f)
+	}
 	return c, nil
+}
+
+func newFilter(col string, fc filterConfig) (Filter, error) {
+	if col == "" {
+		return Filter{}, errors.New("filter: empty column name")
+	}
+	f := Filter{Column: col, Claim: fc.Claim, Param: fc.Param, AllowedClaim: fc.AllowedClaim}
+	switch {
+	case f.Claim != "" && f.Param == "" && f.AllowedClaim == "":
+	case f.Claim == "" && f.Param != "" && f.AllowedClaim != "":
+		if !nameRe.MatchString(f.Param) || f.Param == channelsParam {
+			return Filter{}, fmt.Errorf("filter %q: param must be 1 to 64 letters, digits, '_' or '-', and not %q", col, channelsParam)
+		}
+	default:
+		return Filter{}, fmt.Errorf("filter %q: set either claim, or param and allowed_claim", col)
+	}
+	return f, nil
 }
 
 // Lookup returns the channel with the given name.
@@ -173,144 +241,4 @@ func (s *Set) Channels() []*Channel {
 		cs[i] = s.byName[name]
 	}
 	return cs
-}
-
-// WithKeys returns a copy of s in which each channel has its table's primary
-// key, given in keys by schema.table. Each channel's table must have a key,
-// and the channel's columns must include it, since events identify rows by
-// it. Every problem found is reported, not only the first.
-func (s *Set) WithKeys(keys map[string][]string) (*Set, error) {
-	out := &Set{
-		byName:  make(map[string]*Channel, len(s.byName)),
-		byTable: make(map[string][]*Channel, len(s.byTable)),
-		names:   s.names,
-	}
-	var errs []error
-	for _, name := range s.names {
-		c := *s.byName[name] // a copy: s is left unchanged
-		c.PK = keys[c.QualifiedTable()]
-		if len(c.PK) == 0 {
-			errs = append(errs, fmt.Errorf("channel %q: table %s has no primary key; events identify rows by it", name, c.QualifiedTable()))
-		}
-		for _, col := range c.PK {
-			if !c.columns[col] {
-				errs = append(errs, fmt.Errorf("channel %q: columns must include the primary key column %q", name, col))
-			}
-		}
-		out.byName[name] = &c
-		out.byTable[c.QualifiedTable()] = append(out.byTable[c.QualifiedTable()], &c)
-	}
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return out, nil
-}
-
-// Batch is a committed transaction's changes, matched to channels.
-type Batch struct {
-	LSN        string // commit position, e.g. "0/1A2B3C8"
-	CommitTime time.Time
-	Changes    []Change // in commit order
-}
-
-// Change is one change as a channel delivers it to clients.
-type Change struct {
-	Channel string
-	// Index is the change's position among all of the transaction's
-	// changes, counted before matching. It identifies the change the same
-	// way for every channel and client.
-	Index int
-	Op    change.Op
-	// PK is the row's primary key: the new row's for an insert or update,
-	// the removed row's for a delete. It is nil for a truncate.
-	PK map[string]any
-	// OldPK is the row's previous primary key, set only for an update that
-	// changed it.
-	OldPK map[string]any
-	// Row is the inserted or updated row, with only the channel's columns.
-	// It is nil for a delete or truncate.
-	Row map[string]any
-	// Unchanged lists the channel's columns that an update left unchanged
-	// and PostgreSQL did not send (large, TOASTed values). They are
-	// missing from Row.
-	Unchanged []string
-}
-
-// Route matches each of tx's changes to the channels on its table, and
-// returns them as those channels deliver them. A change on a table with
-// several channels appears once for each, in channel name order. Route
-// returns nil if no change matches any channel.
-func (s *Set) Route(tx *change.Transaction) *Batch {
-	var changes []Change
-	for i, ev := range tx.Events {
-		for _, c := range s.byTable[ev.Schema+"."+ev.Table] {
-			changes = append(changes, c.change(i, ev))
-		}
-	}
-	if len(changes) == 0 {
-		return nil
-	}
-	return &Batch{LSN: tx.LSN, CommitTime: tx.CommitTime, Changes: changes}
-}
-
-// change returns ev, the transaction's change at index i, as the channel
-// delivers it. The maps are new, so channels on the same table never share
-// them.
-func (c *Channel) change(i int, ev change.Event) Change {
-	ch := Change{Channel: c.Name, Index: i, Op: ev.Op}
-	switch ev.Op {
-	case change.Insert:
-		ch.PK = c.key(ev.New)
-		ch.Row = c.project(ev.New)
-	case change.Update:
-		ch.PK = c.key(ev.New)
-		ch.Row = c.project(ev.New)
-		// The old row is sent only when the key changed, or with REPLICA
-		// IDENTITY FULL on every update; compare to tell which.
-		if old := c.key(ev.Old); old != nil && !reflect.DeepEqual(old, ch.PK) {
-			ch.OldPK = old
-		}
-		for _, col := range ev.Unchanged {
-			if c.columns[col] {
-				ch.Unchanged = append(ch.Unchanged, col)
-			}
-		}
-	case change.Delete:
-		// The old row holds at least the key: the replica identity is the
-		// primary key, or the whole row (Check makes sure of this).
-		ch.PK = c.key(ev.Old)
-	}
-	return ch
-}
-
-// project returns a new map with only row's values in the channel's
-// columns.
-func (c *Channel) project(row map[string]any) map[string]any {
-	if row == nil {
-		return nil
-	}
-	out := make(map[string]any, len(c.Columns))
-	for _, col := range c.Columns {
-		if v, ok := row[col]; ok {
-			out[col] = v
-		}
-	}
-	return out
-}
-
-// key returns a new map with row's primary key values, or nil if row is nil
-// or lacks any key column.
-func (c *Channel) key(row map[string]any) map[string]any {
-	if row == nil || len(c.PK) == 0 {
-		return nil
-	}
-	out := make(map[string]any, len(c.PK))
-	for _, col := range c.PK {
-		v, ok := row[col]
-		if !ok {
-			return nil
-		}
-		out[col] = v
-	}
-	return out
 }

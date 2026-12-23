@@ -1,6 +1,7 @@
 // Package sse serves channel changes to browsers as Server-Sent Events.
 //
-// A client chooses channels with the channels query parameter. Each change
+// A client chooses channels, and values for their filters, with query
+// parameters. Each change
 // is one event, named after what happened (insert, update, delete or
 // reset), with JSON data and an ID giving its position: the transaction's
 // commit LSN and the change's index in it, as in "0/1A2B3C8:2". A
@@ -16,7 +17,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gnana997/pgcurrent/internal/change"
@@ -30,34 +30,55 @@ import (
 // client.
 const clientWriteTimeout = 10 * time.Second
 
-// Handler returns an http.Handler that streams the changes from h on the
-// requested channels to the client, until the client disconnects, the
-// client falls too far behind, or h stops. The channels query parameter
-// lists channel names separated by commas; without it, the client receives
-// every channel in channels. Every heartbeat without an event, it sends a
-// comment so idle connections are not closed by proxies.
-func Handler(logger *slog.Logger, h *hub.Hub[*channel.Batch], channels *channel.Set, heartbeat time.Duration) http.Handler {
-	return handler(logger, h, channels, heartbeat, clientWriteTimeout)
+// An Authenticator returns the verified claims of the client making r, or
+// an error if it cannot verify them.
+type Authenticator func(r *http.Request) (channel.Claims, error)
+
+// Handler returns an http.Handler that streams the changes from h to the
+// client, until the client disconnects, the client falls too far behind,
+// or h stops. The client chooses channels with query parameters (see
+// channel.Set.Request), within what the claims authenticate returns allow;
+// with a nil authenticate, every client has no claims. Every heartbeat
+// without an event, it sends a comment so idle connections are not closed
+// by proxies.
+func Handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
+	authenticate Authenticator, heartbeat time.Duration) http.Handler {
+	return handler(logger, h, channels, authenticate, heartbeat, clientWriteTimeout)
 }
 
 // handler is Handler with a configurable write timeout.
-func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch], channels *channel.Set, heartbeat, writeTimeout time.Duration) http.Handler {
+func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
+	authenticate Authenticator, heartbeat, writeTimeout time.Duration) http.Handler {
 	// http.HandlerFunc is a function type with a ServeHTTP method; this
 	// conversion turns the closure into an http.Handler.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		wanted, err := requested(channels, r.URL.Query()["channels"])
+		log := logger.With("remote", r.RemoteAddr)
+
+		var claims channel.Claims
+		if authenticate != nil {
+			var err error
+			if claims, err = authenticate(r); err != nil {
+				log.Debug("client not authenticated", "err", err)
+				http.Error(w, "not authenticated", http.StatusUnauthorized)
+				return
+			}
+		}
+		req, err := channels.Request(claims, r.URL.Query())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			if errors.Is(err, channel.ErrNotAllowed) {
+				status = http.StatusForbidden
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 
 		// Subscribe before the response starts: every transaction committed
 		// after the client sees the stream open is delivered.
-		sub := h.Subscribe()
+		sub := h.Subscribe(req)
 		defer h.Unsubscribe(sub)
 
-		log := logger.With("remote", r.RemoteAddr)
-		log.Debug("client connected", "clients", h.Len(), "channels", len(wanted))
+		log.Debug("client connected", "clients", h.Len(), "channels", len(req))
 		defer log.Debug("client disconnected")
 
 		// rc reaches features of the underlying connection that the
@@ -91,13 +112,9 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch], channels *channel.
 				if !ok {
 					return // dropped for falling behind, or the hub stopped
 				}
-				changes := forClient(batch, wanted)
-				if len(changes) == 0 {
-					continue // nothing on this client's channels
-				}
 				setWriteDeadline(rc, writeTimeout)
 				// All of a transaction's events, then one flush below.
-				if err = writeEvents(w, batch, changes); err == nil {
+				if err = writeEvents(w, batch); err == nil {
 					// Any event keeps the connection busy; a ping is only
 					// needed after heartbeat without one.
 					ticker.Reset(heartbeat)
@@ -138,42 +155,6 @@ func clearWriteDeadline(rc *http.ResponseController) {
 	_ = rc.SetWriteDeadline(time.Time{})
 }
 
-// requested returns the set of channel names a client asked for in the
-// values of its channels query parameter, each a comma-separated list. With
-// no names, the client gets every channel.
-func requested(channels *channel.Set, values []string) (map[string]bool, error) {
-	wanted := make(map[string]bool)
-	for _, v := range values {
-		for name := range strings.SplitSeq(v, ",") {
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
-			if _, ok := channels.Lookup(name); !ok {
-				return nil, fmt.Errorf("unknown channel %q", name)
-			}
-			wanted[name] = true
-		}
-	}
-	if len(wanted) == 0 {
-		for _, name := range channels.Names() {
-			wanted[name] = true
-		}
-	}
-	return wanted, nil
-}
-
-// forClient returns the changes in batch on the client's channels.
-func forClient(batch *channel.Batch, wanted map[string]bool) []channel.Change {
-	var changes []channel.Change
-	for _, c := range batch.Changes {
-		if wanted[c.Channel] {
-			changes = append(changes, c)
-		}
-	}
-	return changes
-}
-
 // eventNames maps each operation to its event name. A truncate removes
 // every row, so the client is told to discard the channel's rows: reset.
 var eventNames = map[change.Op]string{
@@ -197,13 +178,13 @@ type eventData struct {
 // to the client.
 var errEncode = errors.New("encode change")
 
-// writeEvents writes changes, from batch, as one SSE event each. They are
+// writeEvents writes batch's changes as one SSE event each. They are
 // encoded first and written at once, so a change that cannot be encoded
 // leaves nothing half-written. JSON encoding never produces a raw newline,
 // which would end the data line early.
-func writeEvents(w io.Writer, batch *channel.Batch, changes []channel.Change) error {
+func writeEvents(w io.Writer, batch *channel.Batch) error {
 	var buf bytes.Buffer
-	for _, c := range changes {
+	for _, c := range batch.Changes {
 		name, ok := eventNames[c.Op]
 		if !ok {
 			return fmt.Errorf("%w: unknown operation %q", errEncode, c.Op)

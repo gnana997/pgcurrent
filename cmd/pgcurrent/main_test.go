@@ -42,10 +42,14 @@ func testChannels(t *testing.T) *channel.Set {
 	if err != nil {
 		t.Fatalf("parse channels: %v", err)
 	}
-	// The keys run would find with channel.Check.
-	set, err = set.WithKeys(map[string][]string{"public.orders": {"id"}})
+	// What run would find with channel.Check.
+	set, err = set.WithTables(map[string]channel.Table{"public.orders": {
+		PK:              []string{"id"},
+		ReplicaIdentity: "default",
+		Types:           map[string]string{"id": "int8", "item": "text", "status": "text"},
+	}})
 	if err != nil {
-		t.Fatalf("add keys: %v", err)
+		t.Fatalf("add tables: %v", err)
 	}
 	return set
 }
@@ -272,6 +276,11 @@ func TestRunChecksConfigFirst(t *testing.T) {
 		{"no config", "", "-config is required"},
 		{"missing file", filepath.Join(t.TempDir(), "missing.yaml"), "read config"},
 		{"invalid config", writeConfig(t, "channels:\n  a:\n    table: orders\n"), "columns"},
+		{
+			"filter without authentication",
+			writeConfig(t, "channels:\n  mine:\n    table: orders\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n"),
+			`channel "mine": filters need client authentication`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			done := make(chan error, 1)

@@ -12,7 +12,7 @@ import (
 	"github.com/gnana997/pgcurrent/internal/change"
 )
 
-func mustParse(t *testing.T, config string) *Set {
+func mustParse(t testing.TB, config string) *Set {
 	t.Helper()
 	s, err := Parse(strings.NewReader(config))
 	if err != nil {
@@ -54,6 +54,39 @@ channels:
 	}
 }
 
+// withFilter returns a channel definition with a filter on user_id.
+func withFilter(filter string) string {
+	return "channels:\n  a:\n    table: t\n    columns: [id]\n    filter:\n      user_id: " + filter + "\n"
+}
+
+func TestParseFilters(t *testing.T) {
+	t.Parallel()
+
+	s := mustParse(t, `
+channels:
+  store_orders:
+    table: orders
+    columns: [id]
+    filter:
+      user_id: { claim: sub }
+      store_id: { param: store, allowed_claim: stores }
+  orders:
+    table: orders
+    columns: [id]
+`)
+	c, _ := s.Lookup("store_orders")
+	want := []Filter{ // sorted by column
+		{Column: "store_id", Param: "store", AllowedClaim: "stores"},
+		{Column: "user_id", Claim: "sub"},
+	}
+	if !slices.Equal(c.Filters, want) {
+		t.Errorf("filters = %+v, want %+v", c.Filters, want)
+	}
+	if c, _ := s.Lookup("orders"); c.Filters != nil {
+		t.Errorf("orders filters = %+v, want none", c.Filters)
+	}
+}
+
 func TestParseErrors(t *testing.T) {
 	t.Parallel()
 
@@ -73,6 +106,13 @@ func TestParseErrors(t *testing.T) {
 		{"no columns", "channels:\n  a:\n    table: t\n", []string{`channel "a": columns`}},
 		{"duplicate column", "channels:\n  a:\n    table: t\n    columns: [id, id]\n", []string{`"id" listed twice`}},
 		{"empty column", "channels:\n  a:\n    table: t\n    columns: [id, \"\"]\n", []string{"empty column name"}},
+		{"filter with claim and param", withFilter("{ claim: sub, param: p, allowed_claim: c }"), []string{`channel "a": filter "user_id": set either claim, or param and allowed_claim`}},
+		{"filter param without allowed claim", withFilter("{ param: p }"), []string{`filter "user_id": set either claim`}},
+		{"filter allowed claim without param", withFilter("{ allowed_claim: c }"), []string{`filter "user_id": set either claim`}},
+		{"empty filter", withFilter("{}"), []string{`filter "user_id": set either claim`}},
+		{"filter param named channels", withFilter("{ param: channels, allowed_claim: c }"), []string{`param must be`}},
+		{"filter param with a space", withFilter(`{ param: "a b", allowed_claim: c }`), []string{`param must be`}},
+		{"misspelled filter key", withFilter("{ clam: sub }"), []string{"clam"}},
 		{
 			"every problem reported",
 			"channels:\n  a:\n    table: t\n  b:\n    columns: [id]\n",
@@ -134,48 +174,164 @@ channels:
     columns: [org, id, name]
 `
 
-// routeSet is routeConfig with keys: orders by id, users by (org, id).
+// table returns a Table with replica identity "default", and columns given
+// as "name:type".
+func table(pk []string, columns ...string) Table {
+	t := Table{PK: pk, ReplicaIdentity: "default", Types: make(map[string]string)}
+	for _, c := range columns {
+		name, typ, _ := strings.Cut(c, ":")
+		t.Types[name] = typ
+	}
+	return t
+}
+
+// full returns t with replica identity "full".
+func full(t Table) Table {
+	t.ReplicaIdentity = "full"
+	return t
+}
+
+// routeSet is routeConfig with tables: orders keyed by id, users by (org, id).
 func routeSet(t *testing.T) *Set {
 	t.Helper()
-	s, err := mustParse(t, routeConfig).WithKeys(map[string][]string{
-		"public.orders": {"id"},
-		"public.users":  {"org", "id"},
+	s, err := mustParse(t, routeConfig).WithTables(map[string]Table{
+		"public.orders": table([]string{"id"}, "id:int8", "status:text", "notes:text"),
+		"public.users":  table([]string{"org", "id"}, "org:text", "id:int8", "name:text"),
 	})
 	if err != nil {
-		t.Fatalf("WithKeys: %v", err)
+		t.Fatalf("WithTables: %v", err)
 	}
 	return s
 }
 
-func TestWithKeys(t *testing.T) {
+func TestWithTables(t *testing.T) {
 	t.Parallel()
 
 	parsed := mustParse(t, routeConfig)
-	s, err := parsed.WithKeys(map[string][]string{"public.orders": {"id"}, "public.users": {"org", "id"}})
-	if err != nil {
-		t.Fatalf("WithKeys: %v", err)
-	}
+	s := mustWithTables(t, parsed, map[string]Table{
+		"public.orders": table([]string{"id"}, "id:int8"),
+		"public.users":  table([]string{"org", "id"}, "org:text", "id:int8"),
+	})
 	if c, _ := s.Lookup("users"); !slices.Equal(c.PK, []string{"org", "id"}) {
 		t.Errorf("users PK = %v, want [org id]", c.PK)
 	}
 	if c, _ := parsed.Lookup("users"); c.PK != nil {
-		t.Errorf("WithKeys changed the original set: users PK = %v", c.PK)
+		t.Errorf("WithTables changed the original set: users PK = %v", c.PK)
 	}
 	if !slices.Equal(s.Names(), parsed.Names()) {
 		t.Errorf("Names = %v, want %v", s.Names(), parsed.Names())
 	}
+}
 
-	_, err = parsed.WithKeys(map[string][]string{
-		"public.orders": {"id", "region"}, // region is not in any orders channel's columns
-	})
-	for _, want := range []string{
-		`channel "orders": columns must include the primary key column "region"`,
-		`channel "order_ids": columns must include the primary key column "region"`,
-		`channel "users": table public.users has no primary key`,
+func mustWithTables(t testing.TB, s *Set, tables map[string]Table) *Set {
+	t.Helper()
+	out, err := s.WithTables(tables)
+	if err != nil {
+		t.Fatalf("WithTables: %v", err)
+	}
+	return out
+}
+
+func TestWithTablesFilters(t *testing.T) {
+	t.Parallel()
+
+	parsed := mustParse(t, `
+channels:
+  mine:
+    table: orders
+    columns: [id, user_id]
+    filter:
+      user_id: { claim: sub }
+`)
+	ordersFull := full(table([]string{"id"}, "id:int8", "user_id:text"))
+	s := mustWithTables(t, parsed, map[string]Table{"public.orders": ordersFull})
+	c, _ := s.Lookup("mine")
+	if c.Filters[0].kind != kindText {
+		t.Errorf("filter kind = %v, want kindText", c.Filters[0].kind)
+	}
+	if p, _ := parsed.Lookup("mine"); p.Filters[0].kind != kindNone {
+		t.Error("WithTables changed the original set's filters")
+	}
+
+	// With the default replica identity, a filter column must be in the key.
+	keyed := table([]string{"user_id", "id"}, "id:int8", "user_id:text")
+	mustWithTables(t, parsed, map[string]Table{"public.orders": keyed})
+}
+
+func TestWithTablesErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		config string
+		table  Table
+		want   []string
+	}{
+		{
+			name:   "no primary key",
+			config: "channels:\n  a:\n    table: t\n    columns: [id]\n",
+			table:  table(nil, "id:int8"),
+			want:   []string{`channel "a": table public.t has no primary key`},
+		},
+		{
+			name:   "key not in the columns",
+			config: "channels:\n  a:\n    table: t\n    columns: [name]\n",
+			table:  table([]string{"id"}, "id:int8", "name:text"),
+			want:   []string{`channel "a": columns must include the primary key column "id"`},
+		},
+		{
+			name:   "replica identity nothing",
+			config: "channels:\n  a:\n    table: t\n    columns: [id]\n",
+			table:  Table{PK: []string{"id"}, ReplicaIdentity: "nothing"},
+			want:   []string{"REPLICA IDENTITY nothing, so deletes would not carry the primary key"},
+		},
+		{
+			name:   "replica identity index",
+			config: "channels:\n  a:\n    table: t\n    columns: [id]\n",
+			table:  Table{PK: []string{"id"}, ReplicaIdentity: "index"},
+			want:   []string{"REPLICA IDENTITY index"},
+		},
+		{
+			name:   "filter column missing",
+			config: "channels:\n  a:\n    table: t\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n",
+			table:  full(table([]string{"id"}, "id:int8")),
+			want:   []string{`filter column "user_id" of public.t does not exist`},
+		},
+		{
+			name:   "filter column of another type",
+			config: "channels:\n  a:\n    table: t\n    columns: [id]\n    filter:\n      amount: { claim: sub }\n",
+			table:  full(table([]string{"id"}, "id:int8", "amount:numeric")),
+			want:   []string{`cannot filter on column "amount" of type numeric`},
+		},
+		{
+			name:   "filter column outside the key",
+			config: "channels:\n  a:\n    table: t\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n",
+			table:  table([]string{"id"}, "id:int8", "user_id:text"),
+			want:   []string{`filter column "user_id" is not in the primary key of public.t`, "REPLICA IDENTITY FULL"},
+		},
+		{
+			name:   "every problem reported",
+			config: "channels:\n  a:\n    table: t\n    columns: [name]\n    filter:\n      amount: { claim: sub }\n",
+			table:  table(nil, "name:text", "amount:float8"),
+			want:   []string{"has no primary key", `"amount" of type float8`, `"amount" is not in the primary key`},
+		},
 	} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("WithKeys error = %v, want it to contain %q", err, want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := mustParse(t, tc.config).WithTables(map[string]Table{"public.t": tc.table})
+			if err == nil {
+				t.Fatal("WithTables = nil, want an error")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+
+	if _, err := mustParse(t, routeConfig).WithTables(nil); err == nil || !strings.Contains(err.Error(), "table public.orders not found") {
+		t.Errorf("WithTables(nil) = %v, want tables not found", err)
 	}
 }
 

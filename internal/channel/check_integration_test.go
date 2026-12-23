@@ -44,7 +44,7 @@ func TestCheckIntegration(t *testing.T) {
 	nokey := fmt.Sprintf("check_nokey_%d", suffix)
 	nothing := fmt.Sprintf("check_nothing_%d", suffix)
 	for _, stmt := range []string{
-		"CREATE TABLE " + keyed + " (a int, b int, note text, PRIMARY KEY (b, a))",
+		"CREATE TABLE " + keyed + " (a int, b int, note text, price numeric, PRIMARY KEY (b, a))",
 		"CREATE TABLE " + nokey + " (a int)",
 		"CREATE TABLE " + nothing + " (a int PRIMARY KEY)",
 		"ALTER TABLE " + nothing + " REPLICA IDENTITY NOTHING",
@@ -94,7 +94,27 @@ func TestCheckIntegration(t *testing.T) {
 		{
 			name: "replica identity nothing", publication: nothing,
 			config: "channels:\n  a:\n    table: " + nothing + "\n    columns: [a]\n",
-			want:   []string{"REPLICA IDENTITY NOTHING, so deletes would not carry the primary key"},
+			want:   []string{"REPLICA IDENTITY nothing, so deletes would not carry the primary key"},
+		},
+		{
+			name: "filter on a key column", publication: keyed,
+			config: "channels:\n  a:\n    table: " + keyed + "\n    columns: [a, b]\n    filter:\n      a: { claim: sub }\n",
+			wantPK: []string{"b", "a"},
+		},
+		{
+			name: "filter outside the key", publication: "pgcurrent",
+			config: "channels:\n  a:\n    table: orders\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n",
+			want:   []string{`filter column "user_id" is not in the primary key of public.orders`},
+		},
+		{
+			name: "filter column of another type", publication: keyed,
+			config: "channels:\n  a:\n    table: " + keyed + "\n    columns: [a, b]\n    filter:\n      price: { claim: sub }\n",
+			want:   []string{`cannot filter on column "price" of type numeric`},
+		},
+		{
+			name: "filter column not published", publication: narrow,
+			config: "channels:\n  a:\n    table: orders\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n",
+			want:   []string{`filter column "user_id" of public.orders does not exist or is not published`},
 		},
 		{
 			name: "missing publication", publication: "no_such_publication",

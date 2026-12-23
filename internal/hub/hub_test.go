@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,33 @@ import (
 
 // The tests carry transactions, the values the hub was first built for; the
 // hub itself works with any type.
+
+// broadcast is an Index that sends every value to every subscriber, and
+// records the IDs it was told to remove.
+type broadcast[T any] struct {
+	ids     map[uint64]bool
+	removed []uint64
+}
+
+func newBroadcast[T any]() *broadcast[T] {
+	return &broadcast[T]{ids: make(map[uint64]bool)}
+}
+
+func (b *broadcast[T]) Add(id uint64, _ struct{}) { b.ids[id] = true }
+func (b *broadcast[T]) Remove(id uint64) {
+	delete(b.ids, id)
+	b.removed = append(b.removed, id)
+}
+func (b *broadcast[T]) Match(v T, send func(uint64, T)) {
+	for id := range b.ids {
+		send(id, v)
+	}
+}
+
+// newHub returns a hub of transactions that broadcasts them.
+func newHub(buffer int) *Hub[*change.Transaction, struct{}] {
+	return New(buffer, newBroadcast[*change.Transaction]())
+}
 
 // recv receives from c, failing the test instead of hanging if nothing
 // arrives and c is not closed within a second.
@@ -69,7 +97,7 @@ func wantClosed(t *testing.T, name string, c <-chan *change.Transaction) {
 
 // start runs h until the returned input channel is closed. The returned
 // channel is closed when Run has returned.
-func start(h *Hub[*change.Transaction]) (chan<- *change.Transaction, <-chan struct{}) {
+func start[W any](h *Hub[*change.Transaction, W]) (chan<- *change.Transaction, <-chan struct{}) {
 	in := make(chan *change.Transaction)
 	done := make(chan struct{})
 	go func() {
@@ -82,8 +110,8 @@ func start(h *Hub[*change.Transaction]) (chan<- *change.Transaction, <-chan stru
 func TestSubscribersReceiveTheSameTransactionsInOrder(t *testing.T) {
 	t.Parallel()
 
-	h := New[*change.Transaction](4)
-	a, b := h.Subscribe(), h.Subscribe()
+	h := newHub(4)
+	a, b := h.Subscribe(struct{}{}), h.Subscribe(struct{}{})
 	tx1, tx2 := &change.Transaction{XID: 1}, &change.Transaction{XID: 2}
 
 	in, done := start(h)
@@ -101,8 +129,8 @@ func TestSubscribersReceiveTheSameTransactionsInOrder(t *testing.T) {
 func TestSlowSubscriberIsDroppedWithoutAffectingOthers(t *testing.T) {
 	t.Parallel()
 
-	h := New[*change.Transaction](1)
-	slow, fast := h.Subscribe(), h.Subscribe()
+	h := newHub(1)
+	slow, fast := h.Subscribe(struct{}{}), h.Subscribe(struct{}{})
 	tx1, tx2 := &change.Transaction{XID: 1}, &change.Transaction{XID: 2}
 	in, done := start(h)
 
@@ -129,8 +157,8 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("closes the channel and stops deliveries", func(t *testing.T) {
 		t.Parallel()
 
-		h := New[*change.Transaction](4)
-		gone, stays := h.Subscribe(), h.Subscribe()
+		h := newHub(4)
+		gone, stays := h.Subscribe(struct{}{}), h.Subscribe(struct{}{})
 		in, done := start(h)
 
 		h.Unsubscribe(gone)
@@ -148,8 +176,8 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("twice", func(t *testing.T) {
 		t.Parallel()
 
-		h := New[*change.Transaction](4)
-		s := h.Subscribe()
+		h := newHub(4)
+		s := h.Subscribe(struct{}{})
 		h.Unsubscribe(s)
 		h.Unsubscribe(s)
 	})
@@ -157,8 +185,8 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("after being dropped", func(t *testing.T) {
 		t.Parallel()
 
-		h := New[*change.Transaction](1)
-		s := h.Subscribe()
+		h := newHub(1)
+		s := h.Subscribe(struct{}{})
 		in, done := start(h)
 		send(t, in, &change.Transaction{XID: 1})
 		send(t, in, &change.Transaction{XID: 2}) // buffer full: s is dropped
@@ -170,8 +198,8 @@ func TestUnsubscribe(t *testing.T) {
 	t.Run("after the hub stopped", func(t *testing.T) {
 		t.Parallel()
 
-		h := New[*change.Transaction](4)
-		s := h.Subscribe()
+		h := newHub(4)
+		s := h.Subscribe(struct{}{})
 		in, done := start(h)
 		stop(t, in, done)
 
@@ -182,9 +210,9 @@ func TestUnsubscribe(t *testing.T) {
 func TestLen(t *testing.T) {
 	t.Parallel()
 
-	h := New[*change.Transaction](4)
-	a := h.Subscribe()
-	h.Subscribe()
+	h := newHub(4)
+	a := h.Subscribe(struct{}{})
+	h.Subscribe(struct{}{})
 	if got := h.Len(); got != 2 {
 		t.Errorf("Len = %d after two subscribers, want 2", got)
 	}
@@ -202,14 +230,14 @@ func TestLen(t *testing.T) {
 func TestStoppedHub(t *testing.T) {
 	t.Parallel()
 
-	h := New[*change.Transaction](4)
-	s := h.Subscribe()
+	h := newHub(4)
+	s := h.Subscribe(struct{}{})
 	in, done := start(h)
 	stop(t, in, done)
 
 	wantClosed(t, "existing subscriber", s.C())
 	// A subscriber arriving after the hub stopped must not wait forever.
-	wantClosed(t, "late subscriber", h.Subscribe().C())
+	wantClosed(t, "late subscriber", h.Subscribe(struct{}{}).C())
 }
 
 // TestConcurrentUse has subscribers come and go while transactions are
@@ -218,13 +246,13 @@ func TestStoppedHub(t *testing.T) {
 func TestConcurrentUse(t *testing.T) {
 	t.Parallel()
 
-	h := New[*change.Transaction](8)
+	h := newHub(8)
 	in, done := start(h)
 
 	var wg sync.WaitGroup
 	for range 50 {
 		wg.Go(func() {
-			s := h.Subscribe()
+			s := h.Subscribe(struct{}{})
 			defer h.Unsubscribe(s)
 			for range 10 {
 				if _, ok := <-s.C(); !ok {
@@ -256,8 +284,94 @@ func TestNewPanicsWithoutBuffer(t *testing.T) {
 
 	defer func() {
 		if recover() == nil {
-			t.Error("New[*change.Transaction](0) did not panic")
+			t.Error("New(0, newBroadcast[*change.Transaction]()) did not panic")
 		}
 	}()
-	New[*change.Transaction](0)
+	New(0, newBroadcast[*change.Transaction]())
+}
+
+// wantOdd is an Index whose subscribers want either odd or even numbers,
+// and receive them multiplied by their own factor.
+type wantOdd struct {
+	odd    map[uint64]bool
+	factor map[uint64]int
+}
+
+type oddWant struct {
+	odd    bool
+	factor int
+}
+
+func (x *wantOdd) Add(id uint64, w oddWant) { x.odd[id], x.factor[id] = w.odd, w.factor }
+func (x *wantOdd) Remove(id uint64)         { delete(x.odd, id); delete(x.factor, id) }
+func (x *wantOdd) Match(v int, send func(uint64, int)) {
+	for id, odd := range x.odd {
+		if (v%2 == 1) == odd {
+			send(id, v*x.factor[id])
+		}
+	}
+}
+
+func TestIndexDecidesDelivery(t *testing.T) {
+	t.Parallel()
+
+	h := New(4, &wantOdd{odd: map[uint64]bool{}, factor: map[uint64]int{}})
+	odd := h.Subscribe(oddWant{odd: true, factor: 10})
+	even := h.Subscribe(oddWant{odd: false, factor: 100})
+	in := make(chan int)
+	done := make(chan struct{})
+	go func() { h.Run(in); close(done) }()
+
+	for v := range 4 {
+		in <- v
+	}
+	close(in)
+	<-done
+
+	for name, c := range map[string]struct {
+		got  <-chan int
+		want []int
+	}{
+		"odd":  {odd.C(), []int{10, 30}},
+		"even": {even.C(), []int{0, 200}},
+	} {
+		var got []int
+		for v := range c.got { // closed when the hub stopped
+			got = append(got, v)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s subscriber got %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// TestDroppedSubscriberLeavesIndex checks that the index is told about
+// every subscriber that leaves, however it leaves.
+func TestDroppedSubscriberLeavesIndex(t *testing.T) {
+	t.Parallel()
+
+	index := newBroadcast[*change.Transaction]()
+	h := New(1, index)
+	slow := h.Subscribe(struct{}{})
+	left := h.Subscribe(struct{}{})
+	stays := h.Subscribe(struct{}{})
+	h.Unsubscribe(left)
+
+	in, done := start(h)
+	send(t, in, &change.Transaction{XID: 1})
+	recv(t, stays.C())
+	send(t, in, &change.Transaction{XID: 2}) // slow's buffer is full: dropped
+	recv(t, stays.C())
+
+	// The hub calls the index with its lock held; read it the same way.
+	h.mu.Lock()
+	removed := slices.Clone(index.removed)
+	h.mu.Unlock()
+	if !slices.Equal(removed, []uint64{left.id, slow.id}) {
+		t.Errorf("removed %v, want left (%d) then slow (%d)", removed, left.id, slow.id)
+	}
+	stop(t, in, done)
+	if len(index.ids) != 0 {
+		t.Errorf("index still has %v after the hub stopped", index.ids)
+	}
 }

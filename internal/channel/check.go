@@ -9,20 +9,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// publishedTable is what Check needs to know about a published table.
+// publishedTable is what Check finds out about a published table.
 type publishedTable struct {
 	columns []string // published columns
-	pk      []string // primary key columns, in key order
-	// replicaIdentity is pg_class.relreplident: 'd' (default: the primary
-	// key), 'f' (full: every column), 'i' (an index) or 'n' (nothing).
-	replicaIdentity string
+	Table
 }
 
-// Check verifies the channels against the database and returns a copy of s
-// with each table's primary key (see Set.WithKeys). Each channel's table
-// must be in the publication with a primary key and a replica identity that
-// includes it, and each of the channel's columns must be published. Every
-// problem found is reported, not only the first.
+// replicaIdentities names the values of pg_class.relreplident.
+var replicaIdentities = map[string]string{"d": "default", "f": "full", "i": "index", "n": "nothing"}
+
+// Check verifies the channels against the database, and returns a copy of
+// s completed with what the database says about their tables (see
+// Set.WithTables). Each channel's table must be in the publication, and
+// each of its columns and filter columns must be published. Every problem
+// found is reported, not only the first.
 func Check(ctx context.Context, conn *pgx.Conn, publication string, s *Set) (*Set, error) {
 	var exists bool
 	err := conn.QueryRow(ctx,
@@ -34,15 +34,15 @@ func Check(ctx context.Context, conn *pgx.Conn, publication string, s *Set) (*Se
 		return nil, fmt.Errorf("publication %q does not exist; create it with CREATE PUBLICATION", publication)
 	}
 
-	tables, err := publishedTables(ctx, conn, publication)
+	published, err := publishedTables(ctx, conn, publication)
 	if err != nil {
 		return nil, fmt.Errorf("check publication tables: %w", err)
 	}
 
 	var errs []error
-	keys := make(map[string][]string)
+	tables := make(map[string]Table)
 	for _, c := range s.Channels() {
-		t, ok := tables[c.QualifiedTable()]
+		t, ok := published[c.QualifiedTable()]
 		if !ok {
 			errs = append(errs, fmt.Errorf("channel %q: table %s is not in publication %q", c.Name, c.QualifiedTable(), publication))
 			continue
@@ -52,26 +52,25 @@ func Check(ctx context.Context, conn *pgx.Conn, publication string, s *Set) (*Se
 				errs = append(errs, fmt.Errorf("channel %q: column %q of %s does not exist or is not published", c.Name, col, c.QualifiedTable()))
 			}
 		}
-		// A delete carries only the replica identity's columns, so they
-		// must include the primary key.
-		switch t.replicaIdentity {
-		case "n", "i":
-			errs = append(errs, fmt.Errorf("channel %q: table %s has REPLICA IDENTITY %s, so deletes would not carry the primary key; use DEFAULT or FULL",
-				c.Name, c.QualifiedTable(), map[string]string{"n": "NOTHING", "i": "USING INDEX"}[t.replicaIdentity]))
+		for _, f := range c.Filters {
+			if !slices.Contains(t.columns, f.Column) {
+				errs = append(errs, fmt.Errorf("channel %q: filter column %q of %s does not exist or is not published", c.Name, f.Column, c.QualifiedTable()))
+			}
 		}
-		keys[c.QualifiedTable()] = t.pk
+		tables[c.QualifiedTable()] = t.Table
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
-	return s.WithKeys(keys)
+	return s.WithTables(tables)
 }
 
 // publishedTables returns the publication's tables by schema.table.
 func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (map[string]publishedTable, error) {
 	// attnames lists the published columns: all of the table's columns, or
 	// those in the publication's column list. The primary key's columns
-	// come from its index, in key order.
+	// come from its index, in key order. Column names and types are two
+	// arrays in the same order.
 	rows, err := conn.Query(ctx, `
 		SELECT pt.schemaname, pt.tablename, pt.attnames, c.relreplident::text,
 		       ARRAY(SELECT a.attname
@@ -79,7 +78,13 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 		             CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, n)
 		             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
 		             WHERE i.indrelid = c.oid AND i.indisprimary
-		             ORDER BY k.n)
+		             ORDER BY k.n),
+		       ARRAY(SELECT a.attname FROM pg_attribute a
+		             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+		             ORDER BY a.attnum),
+		       ARRAY(SELECT t.typname::text FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+		             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+		             ORDER BY a.attnum)
 		FROM pg_publication_tables pt
 		JOIN pg_namespace ns ON ns.nspname = pt.schemaname
 		JOIN pg_class c ON c.relnamespace = ns.oid AND c.relname = pt.tablename
@@ -89,13 +94,23 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 	}
 	tables := make(map[string]publishedTable)
 	var schema, table, identity string
-	var columns, pk []string
-	_, err = pgx.ForEachRow(rows, []any{&schema, &table, &columns, &identity, &pk}, func() error {
-		tables[schema+"."+table] = publishedTable{
-			columns:         slices.Clone(columns),
-			pk:              slices.Clone(pk),
-			replicaIdentity: identity,
+	var published, pk, names, types []string
+	_, err = pgx.ForEachRow(rows, []any{&schema, &table, &published, &identity, &pk, &names, &types}, func() error {
+		if len(names) != len(types) {
+			return fmt.Errorf("table %s.%s: %d column names but %d types", schema, table, len(names), len(types))
 		}
+		t := publishedTable{
+			columns: slices.Clone(published),
+			Table: Table{
+				PK:              slices.Clone(pk),
+				ReplicaIdentity: replicaIdentities[identity],
+				Types:           make(map[string]string, len(names)),
+			},
+		}
+		for i, name := range names {
+			t.Types[name] = types[i]
+		}
+		tables[schema+"."+table] = t
 		return nil
 	})
 	return tables, err

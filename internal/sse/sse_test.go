@@ -23,7 +23,8 @@ import (
 	"github.com/gnana997/pgcurrent/internal/hub"
 )
 
-// testChannels has two channels on one table and one on another.
+// testChannels has two channels on one table, and two on another, one of
+// them filtered by organization.
 const testChannels = `
 channels:
   orders:
@@ -35,6 +36,11 @@ channels:
   users:
     table: public.users
     columns: [id, name]
+  org_users:
+    table: public.users
+    columns: [id, name]
+    filter:
+      org: { claim: org }
 `
 
 func parseChannels(t *testing.T) *channel.Set {
@@ -43,20 +49,44 @@ func parseChannels(t *testing.T) *channel.Set {
 	if err != nil {
 		t.Fatalf("parse channels: %v", err)
 	}
-	set, err = set.WithKeys(map[string][]string{"public.orders": {"id"}, "public.users": {"id"}})
+	set, err = set.WithTables(map[string]channel.Table{
+		"public.orders": {PK: []string{"id"}, ReplicaIdentity: "default", Types: map[string]string{"id": "int8", "status": "text"}},
+		"public.users":  {PK: []string{"id"}, ReplicaIdentity: "full", Types: map[string]string{"id": "int8", "name": "text", "org": "text"}},
+	})
 	if err != nil {
-		t.Fatalf("add keys: %v", err)
+		t.Fatalf("add tables: %v", err)
 	}
 	return set
 }
 
+// authenticate accepts requests with "Authorization: Org <org>", whose
+// client has the claim org, and requests without the header, whose client
+// has no claims. It refuses any other Authorization.
+func authenticate(r *http.Request) (channel.Claims, error) {
+	auth := r.Header.Get("Authorization")
+	if auth == "" {
+		return nil, nil
+	}
+	org, ok := strings.CutPrefix(auth, "Org ")
+	if !ok {
+		return nil, errors.New("bad credentials")
+	}
+	return channel.Claims{"org": org}, nil
+}
+
 // insert returns a transaction at lsn with one insert into table.
 func insert(lsn, table string) *change.Transaction {
+	return insertOrg(lsn, table, "a")
+}
+
+// insertOrg returns a transaction at lsn with one insert into table, of a
+// row in organization org.
+func insertOrg(lsn, table, org string) *change.Transaction {
 	return &change.Transaction{
 		XID: 1, LSN: lsn, CommitTime: time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC),
 		Events: []change.Event{{
 			Op: change.Insert, Schema: "public", Table: table,
-			New: map[string]any{"id": "7", "status": "paid", "name": "x"},
+			New: map[string]any{"id": "7", "status": "paid", "name": "x", "org": org},
 		}},
 	}
 }
@@ -79,7 +109,7 @@ func TestWriteEvents(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := writeEvents(&buf, batch, batch.Changes); err != nil {
+	if err := writeEvents(&buf, batch); err != nil {
 		t.Fatalf("writeEvents: %v", err)
 	}
 	// The newline inside the status is escaped by JSON, so the data stays
@@ -110,9 +140,9 @@ func TestWriteEventsEncodeError(t *testing.T) {
 			t.Parallel()
 			// The good change comes first: nothing may be written, not
 			// even it, when a later change cannot be encoded.
-			changes := []channel.Change{good, bad}
+			batch := &channel.Batch{LSN: "0/1", Changes: []channel.Change{good, bad}}
 			var buf bytes.Buffer
-			err := writeEvents(&buf, &channel.Batch{LSN: "0/1"}, changes)
+			err := writeEvents(&buf, batch)
 			if !errors.Is(err, errEncode) {
 				t.Fatalf("error = %v, want errEncode", err)
 			}
@@ -126,7 +156,7 @@ func TestWriteEventsEncodeError(t *testing.T) {
 // fixture is a running hub served over HTTP at /events, the way the
 // command serves it.
 type fixture struct {
-	hub      *hub.Hub[*channel.Batch]
+	hub      *hub.Hub[*channel.Batch, channel.Request]
 	channels *channel.Set
 	in       chan *channel.Batch
 	stopOnce sync.Once
@@ -151,9 +181,10 @@ func newFixture(t *testing.T, heartbeat time.Duration) *fixture {
 func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 	t.Helper()
 
+	channels := parseChannels(t)
 	f := &fixture{
-		hub:      hub.New[*channel.Batch](8),
-		channels: parseChannels(t),
+		hub:      hub.New(8, channel.NewIndex(channels)),
+		channels: channels,
 		in:       make(chan *channel.Batch),
 		handled:  make(chan struct{}),
 	}
@@ -163,15 +194,12 @@ func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 		close(hubDone)
 	}()
 
-	events := handler(slog.New(slog.DiscardHandler), f.hub, f.channels, cfg.heartbeat, cfg.writeTimeout)
-	first := true
+	events := handler(slog.New(slog.DiscardHandler), f.hub, f.channels, authenticate, cfg.heartbeat, cfg.writeTimeout)
+	var handledOnce sync.Once
 	mux := http.NewServeMux()
 	mux.Handle("GET /events", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		events.ServeHTTP(w, r)
-		if first { // the tests make one streaming request each
-			first = false
-			close(f.handled)
-		}
+		handledOnce.Do(func() { close(f.handled) })
 	}))
 	srv := httptest.NewUnstartedServer(mux)
 	if cfg.http2 {
@@ -235,11 +263,20 @@ func (f *fixture) openChannels(t *testing.T, channels string) *stream {
 
 func (f *fixture) openURL(t *testing.T, target string) *stream {
 	t.Helper()
+	return f.openAs(t, target, "")
+}
+
+// openAs opens target with the given Authorization header, if not empty.
+func (f *fixture) openAs(t *testing.T, target, authorization string) *stream {
+	t.Helper()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
+	}
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
 	}
 
 	// The handler flushes its headers at once, so Do returns before any
@@ -447,32 +484,90 @@ func TestHandlerSkipsTransactionsOnOtherChannels(t *testing.T) {
 	}
 }
 
-func TestHandlerRejectsUnknownChannel(t *testing.T) {
+// TestHandlerFiltersRowsPerClient checks that each client on a filtered
+// channel receives only the rows its claims allow.
+func TestHandlerFiltersRowsPerClient(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t, time.Minute)
-	// The timeout covers reading the body, which would never end if the
-	// request were accepted as a stream.
-	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(f.url + "?channels=orders,nope")
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	a := f.openAs(t, f.url+"?channels=org_users", "Org a")
+	b := f.openAs(t, f.url+"?channels=org_users", "Org b")
 
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", resp.StatusCode)
+	f.send(t, insertOrg("0/100", "users", "a"))
+	f.send(t, insertOrg("0/200", "users", "b"))
+	f.send(t, insertOrg("0/300", "users", "a"))
+
+	for _, want := range []string{"0/100:0", "0/300:0"} {
+		if ev := a.nextEvent(t); ev.id != want || ev.data.Channel != "org_users" {
+			t.Errorf("org a: event %s on %s, want %s on org_users", ev.id, ev.data.Channel, want)
+		}
 	}
-	if !strings.Contains(string(body), `unknown channel "nope"`) {
-		t.Errorf("body = %q, want it to name the unknown channel", body)
+	if ev := b.nextEvent(t); ev.id != "0/200:0" {
+		t.Errorf("org b: first event %s, want 0/200:0", ev.id)
 	}
-	select {
-	case <-f.handled:
-	case <-time.After(time.Second):
-		t.Fatal("handler still running after rejecting the request")
+}
+
+// TestHandlerDefaultLeavesOutUnavailableChannels checks that a client
+// asking for no channel in particular gets those its claims allow.
+func TestHandlerDefaultLeavesOutUnavailableChannels(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, time.Minute)
+	s := f.open(t) // no claims: org_users is not available
+	f.send(t, insertOrg("0/100", "users", "a"))
+	f.send(t, insert("0/200", "orders"))
+
+	if ev := s.nextEvent(t); ev.id != "0/100:0" || ev.data.Channel != "users" {
+		t.Errorf("event %s on %s, want 0/100:0 on users", ev.id, ev.data.Channel)
 	}
-	if got := f.hub.Len(); got != 0 {
-		t.Errorf("hub has %d subscribers after a rejected request, want 0", got)
+	// An org_users event for 0/100 would come next.
+	if ev := s.nextEvent(t); ev.id != "0/200:0" {
+		t.Errorf("event %s on %s, want 0/200:0", ev.id, ev.data.Channel)
+	}
+}
+
+func TestHandlerRefusesRequests(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, query, authorization string
+		status                     int
+		body                       string
+	}{
+		{"unknown channel", "?channels=orders,nope", "", http.StatusBadRequest, `unknown channel "nope"`},
+		{"bad credentials", "", "Basic x", http.StatusUnauthorized, "not authenticated"},
+		{"channel not allowed", "?channels=org_users", "", http.StatusForbidden, `channel "org_users": not allowed`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, time.Minute)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, f.url+tc.query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.authorization != "" {
+				req.Header.Set("Authorization", tc.authorization)
+			}
+			// The timeout covers reading the body, which would never end
+			// if the request were accepted as a stream.
+			resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.status || !strings.Contains(string(body), tc.body) {
+				t.Errorf("response %d %q, want %d containing %q", resp.StatusCode, body, tc.status, tc.body)
+			}
+			select {
+			case <-f.handled:
+			case <-time.After(time.Second):
+				t.Fatal("handler still running after refusing the request")
+			}
+			if got := f.hub.Len(); got != 0 {
+				t.Errorf("hub has %d subscribers after a refused request, want 0", got)
+			}
+		})
 	}
 }
 

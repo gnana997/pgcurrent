@@ -114,6 +114,13 @@ func run(ctx context.Context, logger *slog.Logger, opts options) error {
 	if opts.channels, err = channel.Load(opts.config); err != nil {
 		return err
 	}
+	// A filter's values come from verified claims, and clients cannot be
+	// authenticated yet: without claims, no client could subscribe.
+	for _, c := range opts.channels.Channels() {
+		if len(c.Filters) > 0 {
+			return fmt.Errorf("config %s: channel %q: filters need client authentication, which this version does not support", opts.config, c.Name)
+		}
+	}
 	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -173,7 +180,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	h := hub.New[*channel.Batch](subscriberBuffer)
+	h := hub.New(subscriberBuffer, channel.NewIndex(opts.channels))
 	hubIn := make(chan *channel.Batch)
 	hubDone := make(chan struct{})
 	go func() {
@@ -182,7 +189,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, heartbeat))
+	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, nil, heartbeat))
 	if opts.demo {
 		mux.Handle("GET /", demo.Handler())
 	}
