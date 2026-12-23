@@ -190,3 +190,28 @@ func TestAssembler(t *testing.T) {
 		})
 	}
 }
+
+func TestAssemblerInTransaction(t *testing.T) {
+	t.Parallel()
+
+	asm := &assembler{dec: newDecoder()}
+	steps := []struct {
+		msg  pglogrepl.Message
+		want bool
+	}{
+		{ordersRelation(), false},
+		{begin(1, 0x100), true},
+		{insertOrder("7"), true},
+		{commit(0x100), false},
+		{begin(2, 0x200), true}, // an empty transaction is still open until its COMMIT
+		{commit(0x200), false},
+	}
+	for i, step := range steps {
+		if _, err := asm.add(step.msg); err != nil {
+			t.Fatalf("step %d (%T): %v", i, step.msg, err)
+		}
+		if got := asm.inTransaction(); got != step.want {
+			t.Errorf("after step %d (%T): inTransaction = %t, want %t", i, step.msg, got, step.want)
+		}
+	}
+}

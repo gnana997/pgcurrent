@@ -3,6 +3,7 @@ package replication
 import (
 	"encoding/binary"
 	"log/slog"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +65,30 @@ func TestReplicationConnConfig(t *testing.T) {
 				t.Errorf("database = %q, want %q", cfg.Database, tt.wantDatabase)
 			}
 		})
+	}
+}
+
+func TestReplicationConnConfigPinsSessionSettings(t *testing.T) {
+	t.Parallel()
+
+	// The connection string tries to override two pinned settings, with
+	// different capitalization.
+	cfg, err := replicationConnConfig(
+		"postgres://u:p@localhost/app?DateStyle=SQL&TimeZone=Asia/Kolkata&application_name=app")
+	if err != nil {
+		t.Fatalf("replicationConnConfig: %v", err)
+	}
+
+	want := map[string]string{
+		"replication":        "database",
+		"datestyle":          "ISO",
+		"intervalstyle":      "postgres",
+		"timezone":           "UTC",
+		"extra_float_digits": "3",
+		"application_name":   "app", // other settings are kept
+	}
+	if !maps.Equal(cfg.RuntimeParams, want) {
+		t.Errorf("RuntimeParams = %v, want %v", cfg.RuntimeParams, want)
 	}
 }
 
@@ -232,5 +257,33 @@ func TestHandleMessage(t *testing.T) {
 
 	if _, _, err := handleMessage(logger, asm, []byte{'?'}); err == nil {
 		t.Error("unknown message type: got nil error")
+	}
+}
+
+func TestConfirmedAfterKeepalive(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		delivered     pglogrepl.LSN
+		serverWALEnd  pglogrepl.LSN
+		inTransaction bool
+		want          pglogrepl.LSN
+	}{
+		{name: "between transactions, server ahead: confirm it", delivered: 0x100, serverWALEnd: 0x200, want: 0x200},
+		{name: "inside a transaction: hold", delivered: 0x100, serverWALEnd: 0x200, inTransaction: true, want: 0x100},
+		{name: "server not ahead: hold", delivered: 0x200, serverWALEnd: 0x200, want: 0x200},
+		{name: "never move backwards", delivered: 0x200, serverWALEnd: 0x100, want: 0x200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := confirmedAfterKeepalive(tt.delivered, tt.serverWALEnd, tt.inTransaction)
+			if got != tt.want {
+				t.Errorf("confirmedAfterKeepalive(%s, %s, %t) = %s, want %s",
+					tt.delivered, tt.serverWALEnd, tt.inTransaction, got, tt.want)
+			}
+		})
 	}
 }

@@ -60,3 +60,9 @@ func (a *assembler) add(msg pglogrepl.Message) (*change.Transaction, error) {
 		return nil, nil
 	}
 }
+
+// inTransaction reports whether a BEGIN has been received whose COMMIT has
+// not.
+func (a *assembler) inTransaction() bool {
+	return a.tx != nil
+}

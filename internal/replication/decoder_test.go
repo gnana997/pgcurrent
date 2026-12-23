@@ -57,6 +57,47 @@ func TestDecodeValue(t *testing.T) {
 			check: equals(uuidText),
 		},
 		{
+			name: "timestamptz outside RFC 3339 years keeps PostgreSQL's text",
+			oid:  pgtype.TimestamptzOID, text: "0044-03-15 10:00:00+00 BC",
+			check: equals("0044-03-15 10:00:00+00 BC"),
+		},
+		{name: "date", oid: pgtype.DateOID, text: "2026-12-23", check: equals("2026-12-23")},
+		{name: "date BC", oid: pgtype.DateOID, text: "0044-03-15 BC", check: equals("0044-03-15 BC")},
+		{name: "date infinity", oid: pgtype.DateOID, text: "infinity", check: equals("infinity")},
+		{name: "time", oid: pgtype.TimeOID, text: "10:00:00.5", check: equals("10:00:00.5")},
+		{name: "time end of day", oid: pgtype.TimeOID, text: "24:00:00", check: equals("24:00:00")},
+		{
+			name: "timestamp has no offset",
+			oid:  pgtype.TimestampOID, text: "2026-12-23 10:00:00.5",
+			check: equals("2026-12-23T10:00:00.5"),
+		},
+		{
+			name: "timestamp in year 1",
+			oid:  pgtype.TimestampOID, text: "0001-01-01 00:00:00",
+			check: equals("0001-01-01T00:00:00"),
+		},
+		{
+			name: "timestamp BC keeps PostgreSQL's text",
+			oid:  pgtype.TimestampOID, text: "0044-03-15 10:00:00 BC",
+			check: equals("0044-03-15 10:00:00 BC"),
+		},
+		{
+			name: "timestamp after 9999 keeps PostgreSQL's text",
+			oid:  pgtype.TimestampOID, text: "10000-01-01 00:00:00",
+			check: equals("10000-01-01 00:00:00"),
+		},
+		{
+			name: "timestamp infinity",
+			oid:  pgtype.TimestampOID, text: "-infinity",
+			check: equals(pgtype.NegativeInfinity),
+		},
+		{
+			name: "interval is an ISO 8601 duration",
+			oid:  pgtype.IntervalOID, text: "1 year 2 mons 3 days 04:05:06.5",
+			check: equals("P1Y2M3DT4H5M6.5S"),
+		},
+		{name: "interval infinity", oid: pgtype.IntervalOID, text: "infinity", check: equals("infinity")},
+		{
 			// pgtype.Numeric holds a *big.Int, so compare what clients will
 			// see: its exact JSON encoding.
 			name: "numeric stays exact",
@@ -88,6 +129,7 @@ func TestDecodeValue(t *testing.T) {
 		},
 		{name: "invalid int8", oid: pgtype.Int8OID, text: "abc", wantErr: "decode int8"},
 		{name: "invalid timestamptz", oid: pgtype.TimestamptzOID, text: "yesterday-ish", wantErr: "decode timestamptz"},
+		{name: "invalid interval", oid: pgtype.IntervalOID, text: "soon", wantErr: "decode interval"},
 	}
 
 	for _, tt := range tests {
@@ -106,6 +148,46 @@ func TestDecodeValue(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			tt.check(t, got)
+		})
+	}
+}
+
+// TestDecodeInterval checks intervals against PostgreSQL's own output: text
+// is what the server sends with IntervalStyle = postgres, and want is what it
+// prints for the same value with IntervalStyle = iso_8601.
+func TestDecodeInterval(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct{ text, want string }{
+		{"1 year 2 mons 3 days 04:05:06.5", "P1Y2M3DT4H5M6.5S"},
+		{"-00:00:01.5", "PT-1.5S"},
+		{"00:00:00", "PT0S"},
+		{"1 mon -2 days", "P1M-2D"},
+		{"-1 years -2 mons", "P-1Y-2M"},
+		{"00:00:00.000001", "PT0.000001S"},
+		{"-1 days +02:03:04", "P-1DT2H3M4S"},
+		{"1 day -00:00:00.25", "P1DT-0.25S"},
+		{"25:00:00", "PT25H"},
+		{"-02:00:00", "PT-2H"},
+		{"00:01:30.123456", "PT1M30.123456S"},
+		{"00:59:00", "PT59M"},
+		{"-00:00:00.5", "PT-0.5S"},
+		{"-00:01:00.5", "PT-1M-0.5S"},
+		{"178000000 years", "P178000000Y"},
+		{"infinity", "infinity"},
+		{"-infinity", "-infinity"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.text, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := newDecoder().decodeValue(pgtype.IntervalOID, []byte(tt.text))
+			if err != nil {
+				t.Fatalf("decodeValue: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("got %v, want %q", got, tt.want)
+			}
 		})
 	}
 }

@@ -210,6 +210,8 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 					return fmt.Errorf("parse keepalive: %w", err)
 				}
 				logger.Debug("keepalive", "serverWALEnd", ka.ServerWALEnd, "replyRequested", ka.ReplyRequested)
+				delivered = confirmedAfterKeepalive(delivered, ka.ServerWALEnd, asm.inTransaction())
+				received = max(received, delivered)
 				if ka.ReplyRequested {
 					// Force a status update on the next iteration.
 					nextStatusDeadline = time.Time{}
@@ -245,6 +247,27 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 			logger.Warn("unexpected message", "type", fmt.Sprintf("%T", rawMsg))
 		}
 	}
+}
+
+// confirmedAfterKeepalive returns the position that can be confirmed after a
+// keepalive reporting serverWALEnd, given the position confirmed so far.
+//
+// WAL is shared by every table and database in the cluster, and pgoutput
+// sends nothing for changes outside the publication (PostgreSQL 15+ skips
+// even their BEGIN and COMMIT). Without this, an application writing only to
+// unpublished tables would never move the confirmed position, and the server
+// would retain its WAL until max_slot_wal_keep_size invalidates the slot.
+//
+// serverWALEnd is how far the server has decoded: every transaction that
+// committed before it has already been sent. Between transactions, all of
+// those have been delivered, so it is safe to confirm. Inside a transaction
+// it is not: if the process stopped before delivering it, the server would
+// resume after it, and the transaction would be lost.
+func confirmedAfterKeepalive(delivered, serverWALEnd pglogrepl.LSN, inTransaction bool) pglogrepl.LSN {
+	if inTransaction || serverWALEnd <= delivered {
+		return delivered
+	}
+	return serverWALEnd
 }
 
 // handleMessage parses one pgoutput message and feeds it to asm. On COMMIT it
@@ -287,7 +310,30 @@ func replicationConnConfig(connString string) (*pgconn.Config, error) {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 	cfg.RuntimeParams["replication"] = "database"
+
+	// Setting names are case-insensitive, so drop any spelling of a pinned
+	// setting from the connection string before adding ours. (Deleting map
+	// entries while ranging over the map is allowed in Go.)
+	for name := range cfg.RuntimeParams {
+		if _, pinned := sessionSettings[strings.ToLower(name)]; pinned {
+			delete(cfg.RuntimeParams, name)
+		}
+	}
+	for name, value := range sessionSettings {
+		cfg.RuntimeParams[name] = value
+	}
 	return cfg, nil
+}
+
+// sessionSettings are sent when connecting. pgoutput writes column values
+// with the session's output functions, so these settings decide the text the
+// decoder parses; pinning them means server, database or role defaults
+// cannot change it.
+var sessionSettings = map[string]string{
+	"datestyle":          "ISO",      // dates as 2026-12-23, the only style pgtype parses
+	"intervalstyle":      "postgres", // the interval style pgtype parses
+	"timezone":           "UTC",      // timestamptz text that is not reformatted stays in UTC
+	"extra_float_digits": "3",        // floats in full precision on every server version
 }
 
 // quoteLiteral quotes s as a SQL string literal.

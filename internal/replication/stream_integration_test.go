@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // testDBEnv names the environment variable holding the connection string of
@@ -131,6 +133,108 @@ func TestStreamIntegration(t *testing.T) {
 			`SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&n)
 		return err == nil && n == 0
 	}, "temporary slot %q was not dropped", slot)
+}
+
+// TestStreamConfirmsUnpublishedWALIntegration checks that the slot's
+// confirmed position keeps up with WAL written only to tables outside the
+// publication, for which the server sends no transactions at all.
+func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
+	dsn := testDB(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	db, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	suffix := time.Now().UnixNano()
+	slot := fmt.Sprintf("pgcurrent_test_%d", suffix)
+	table := fmt.Sprintf("pgcurrent_test_unpublished_%d", suffix)
+	if _, err := db.Exec(ctx, "CREATE TABLE "+table+" (n int)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(context.Background(), "DROP TABLE "+table); err != nil {
+			t.Errorf("cleanup: drop %s: %v", table, err)
+		}
+	})
+
+	logs := newRecordingHandler()
+	txs := make(chan *change.Transaction)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Stream(ctx, slog.New(logs), Config{
+			DatabaseURL:    dsn,
+			SlotName:       slot,
+			StatusInterval: time.Second,
+		}, txs)
+	}()
+	// Other activity on the database may still produce transactions; keep
+	// receiving so Stream never waits on this test. The loop ends when
+	// Stream closes txs.
+	go func() {
+		for range txs {
+		}
+	}()
+	logs.waitFor(t, "streaming started", 10*time.Second)
+
+	if _, err := db.Exec(ctx, "INSERT INTO "+table+" SELECT generate_series(1, 1000)"); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	var written string
+	if err := db.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&written); err != nil {
+		t.Fatalf("read WAL position: %v", err)
+	}
+
+	// Both reported positions must move: the slot's confirmed position
+	// (from the flush position) and the write position.
+	waitUntil(t, 10*time.Second, func() bool {
+		var confirmed bool
+		err := db.QueryRow(context.Background(), `
+			SELECT s.confirmed_flush_lsn >= $1::pg_lsn AND r.write_lsn >= $1::pg_lsn
+			FROM pg_replication_slots s JOIN pg_stat_replication r ON r.pid = s.active_pid
+			WHERE s.slot_name = $2`,
+			written, slot).Scan(&confirmed)
+		return err == nil && confirmed
+	}, "slot %q did not confirm unpublished WAL up to %s", slot, written)
+
+	cancel()
+	select {
+	case <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream did not return after cancel")
+	}
+}
+
+// TestSessionSettingsIntegration checks that the server applies the pinned
+// settings to the replication session, where pgoutput formats values.
+func TestSessionSettingsIntegration(t *testing.T) {
+	dsn := testDB(t)
+
+	cfg, err := replicationConnConfig(dsn)
+	if err != nil {
+		t.Fatalf("replicationConnConfig: %v", err)
+	}
+	conn, err := pgconn.ConnectConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+
+	for name, want := range sessionSettings {
+		results, err := conn.Exec(t.Context(), "SHOW "+name).ReadAll()
+		if err != nil {
+			t.Fatalf("SHOW %s: %v", name, err)
+		}
+		got := string(results[0].Rows[0][0])
+		// DateStyle also reports the field order, e.g. "ISO, MDY".
+		if got != want && !strings.HasPrefix(got, want+",") {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
 }
 
 // waitForInsert receives transactions from txs until one inserts an order
