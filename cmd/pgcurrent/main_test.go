@@ -42,6 +42,11 @@ func testChannels(t *testing.T) *channel.Set {
 	if err != nil {
 		t.Fatalf("parse channels: %v", err)
 	}
+	// The keys run would find with channel.Check.
+	set, err = set.WithKeys(map[string][]string{"public.orders": {"id"}})
+	if err != nil {
+		t.Fatalf("add keys: %v", err)
+	}
 	return set
 }
 
@@ -309,6 +314,140 @@ func TestRunChecksChannelsIntegration(t *testing.T) {
 	}
 }
 
+// TestRunIntegration checks that run, from its flags to the stream, sends
+// events identified by the primary keys it finds in the database.
+func TestRunIntegration(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+
+	// run listens itself, so find a free port for it.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	suffix := time.Now().UnixNano()
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, slog.New(slog.DiscardHandler), options{
+			dbURL:       dsn,
+			addr:        addr,
+			publication: "pgcurrent",
+			slot:        fmt.Sprintf("pgcurrent_run_test_%d", suffix),
+			config:      writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
+		})
+	}()
+
+	// run checks the channels before serving; wait until it answers.
+	var data <-chan string
+	for start := time.Now(); data == nil; {
+		if resp, err := http.Head("http://" + addr + "/events"); err == nil {
+			_ = resp.Body.Close()
+			data = openEvents(t, "http://"+addr+"/events")
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("run returned %v before serving", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("run not serving within 10s")
+		}
+	}
+
+	event, line := insertUntilReceived(t, ctx, dsn, data, fmt.Sprintf("run-test-%d-", suffix))
+	if event != "insert" || !strings.Contains(line, `"pk":{"id":"`) {
+		t.Errorf("event %q with %s, want an insert with the row's key", event, line)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("run returned %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return within 10s of cancel")
+	}
+}
+
+// openEvents connects to the stream at url and returns its event and data
+// lines, in a channel that is closed when the stream ends.
+func openEvents(t *testing.T, url string) <-chan string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		r := bufio.NewReader(resp.Body)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.HasPrefix(line, "event: ") || strings.HasPrefix(line, "data: ") {
+				lines <- strings.TrimSuffix(line, "\n")
+			}
+		}
+	}()
+	return lines
+}
+
+// insertUntilReceived inserts rows into orders, with items starting with
+// prefix, until one arrives on lines, and returns its event name and data
+// line. Replication starts in the background, and a row inserted before its
+// slot exists is never sent, so a new row is inserted every half second.
+// The rows are deleted when the test ends.
+func insertUntilReceived(t *testing.T, ctx context.Context, dsn string, lines <-chan string, prefix string) (event, data string) {
+	t.Helper()
+	db, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(context.Background(), `DELETE FROM orders WHERE item LIKE $1`, prefix+"%"); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+		_ = db.Close(context.Background())
+	})
+
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(15 * time.Second)
+	for n := 0; ; {
+		select {
+		case <-tick.C:
+			n++
+			if _, err := db.Exec(ctx, `INSERT INTO orders (user_id, item, amount) VALUES ('test', $1, 1)`,
+				fmt.Sprintf("%s%d", prefix, n)); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatal("stream ended before any inserted row arrived")
+			}
+			if name, ok := strings.CutPrefix(line, "event: "); ok {
+				event = name // the data line follows
+			} else if strings.Contains(line, prefix) {
+				return event, line
+			}
+		case <-deadline:
+			t.Fatal("no inserted row arrived over SSE within 15s")
+		}
+	}
+}
+
 // TestServeHTTPS checks that with a TLS configuration, serve streams events
 // over HTTPS, with HTTP/2 offered to clients that support it.
 func TestServeHTTPS(t *testing.T) {
@@ -430,64 +569,13 @@ func TestServeIntegration(t *testing.T) {
 		})
 	}()
 
-	// Connect a client, and collect the data lines it receives.
-	resp, err := http.Get("http://" + ln.Addr().String() + "/events")
-	if err != nil {
-		t.Fatalf("GET /events: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data := make(chan string)
-	go func() {
-		defer close(data)
-		r := bufio.NewReader(resp.Body)
-		for {
-			line, err := r.ReadString('\n')
-			if err != nil {
-				return
-			}
-			if s, ok := strings.CutPrefix(line, "data: "); ok {
-				data <- s
-			}
-		}
-	}()
-
-	db, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	data := openEvents(t, "http://"+ln.Addr().String()+"/events")
 	prefix := fmt.Sprintf("serve-test-%d-", suffix)
-	t.Cleanup(func() {
-		if _, err := db.Exec(context.Background(), `DELETE FROM orders WHERE item LIKE $1`, prefix+"%"); err != nil {
-			t.Errorf("cleanup: %v", err)
-		}
-	})
-
-	// Replication starts in the background, and a row inserted before its
-	// slot exists is never sent. Insert a new row every half second until
-	// one arrives.
-	var item string
-	tick := time.NewTicker(500 * time.Millisecond)
-	defer tick.Stop()
-	deadline := time.After(15 * time.Second)
-	for n := 0; item == ""; {
-		select {
-		case <-tick.C:
-			n++
-			if _, err := db.Exec(ctx, `INSERT INTO orders (user_id, item, amount) VALUES ('test', $1, 1)`,
-				fmt.Sprintf("%s%d", prefix, n)); err != nil {
-				t.Fatalf("insert: %v", err)
-			}
-		case line, ok := <-data:
-			if !ok {
-				t.Fatal("stream ended before any inserted row arrived")
-			}
-			if i := strings.Index(line, prefix); i >= 0 {
-				item = line[i : i+strings.IndexByte(line[i:], '"')]
-			}
-		case <-deadline:
-			t.Fatal("no inserted row arrived over SSE within 15s")
-		}
+	event, line := insertUntilReceived(t, ctx, dsn, data, prefix)
+	i := strings.Index(line, prefix)
+	item := line[i : i+strings.IndexByte(line[i:], '"')]
+	if event != "insert" || !strings.Contains(line, `"channel":"orders","pk":{"id":"`) {
+		t.Errorf("event %q with %s, want an insert on orders with the row's key", event, line)
 	}
 
 	cancel()

@@ -121,6 +121,14 @@ func TestScriptInsertsText(t *testing.T) {
 	if !strings.Contains(script, `new EventSource("events")`) {
 		t.Error(`app.js does not read the stream from "events", relative to the page`)
 	}
+	// Every event is named, and EventSource passes named events only to
+	// listeners for their name, never to onmessage.
+	if strings.Contains(script, "onmessage") {
+		t.Error("app.js uses onmessage, which receives no named events")
+	}
+	if !strings.Contains(script, `["insert", "update", "delete", "reset"]`) {
+		t.Error("app.js does not listen for each event name")
+	}
 }
 
 func TestUnknownFile(t *testing.T) {

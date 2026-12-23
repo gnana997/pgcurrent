@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,13 +37,64 @@ func TestCheckIntegration(t *testing.T) {
 		}
 	})
 
+	// Tables with a composite key, no key, and REPLICA IDENTITY NOTHING,
+	// each published under its own name.
+	suffix := time.Now().UnixNano()
+	keyed := fmt.Sprintf("check_keyed_%d", suffix)
+	nokey := fmt.Sprintf("check_nokey_%d", suffix)
+	nothing := fmt.Sprintf("check_nothing_%d", suffix)
+	for _, stmt := range []string{
+		"CREATE TABLE " + keyed + " (a int, b int, note text, PRIMARY KEY (b, a))",
+		"CREATE TABLE " + nokey + " (a int)",
+		"CREATE TABLE " + nothing + " (a int PRIMARY KEY)",
+		"ALTER TABLE " + nothing + " REPLICA IDENTITY NOTHING",
+		"CREATE PUBLICATION " + keyed + " FOR TABLE " + keyed,
+		"CREATE PUBLICATION " + nokey + " FOR TABLE " + nokey + " WITH (publish = 'insert')",
+		"CREATE PUBLICATION " + nothing + " FOR TABLE " + nothing + " WITH (publish = 'insert')",
+	} {
+		if _, err := conn.Exec(t.Context(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, name := range []string{keyed, nokey, nothing} {
+			for _, stmt := range []string{"DROP PUBLICATION IF EXISTS " + name, "DROP TABLE IF EXISTS " + name} {
+				if _, err := conn.Exec(context.Background(), stmt); err != nil {
+					t.Errorf("%s: %v", stmt, err)
+				}
+			}
+		}
+	})
+
 	for _, tc := range []struct {
 		name, publication, config string
 		want                      []string // substrings of the error; none means no error
+		wantPK                    []string // when there is no error
 	}{
 		{
 			name: "valid", publication: "pgcurrent",
 			config: "channels:\n  a:\n    table: orders\n    columns: [id, status, meta]\n",
+			wantPK: []string{"id"},
+		},
+		{
+			name: "composite key in key order", publication: keyed,
+			config: "channels:\n  a:\n    table: " + keyed + "\n    columns: [note, b, a]\n",
+			wantPK: []string{"b", "a"},
+		},
+		{
+			name: "key not in the columns", publication: "pgcurrent",
+			config: "channels:\n  a:\n    table: orders\n    columns: [status]\n",
+			want:   []string{`channel "a": columns must include the primary key column "id"`},
+		},
+		{
+			name: "no primary key", publication: nokey,
+			config: "channels:\n  a:\n    table: " + nokey + "\n    columns: [a]\n",
+			want:   []string{"has no primary key"},
+		},
+		{
+			name: "replica identity nothing", publication: nothing,
+			config: "channels:\n  a:\n    table: " + nothing + "\n    columns: [a]\n",
+			want:   []string{"REPLICA IDENTITY NOTHING, so deletes would not carry the primary key"},
 		},
 		{
 			name: "missing publication", publication: "no_such_publication",
@@ -73,10 +125,15 @@ func TestCheckIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse: %v", err)
 			}
-			err = Check(t.Context(), conn, tc.publication, s)
+			checked, err := Check(t.Context(), conn, tc.publication, s)
 			if len(tc.want) == 0 {
 				if err != nil {
-					t.Errorf("Check: %v", err)
+					t.Fatalf("Check: %v", err)
+				}
+				for _, c := range checked.Channels() {
+					if !slices.Equal(c.PK, tc.wantPK) {
+						t.Errorf("channel %q: PK = %v, want %v", c.Name, c.PK, tc.wantPK)
+					}
 				}
 				return
 			}

@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +43,10 @@ func parseChannels(t *testing.T) *channel.Set {
 	if err != nil {
 		t.Fatalf("parse channels: %v", err)
 	}
+	set, err = set.WithKeys(map[string][]string{"public.orders": {"id"}, "public.users": {"id"}})
+	if err != nil {
+		t.Fatalf("add keys: %v", err)
+	}
 	return set
 }
 
@@ -58,46 +61,65 @@ func insert(lsn, table string) *change.Transaction {
 	}
 }
 
-func TestWriteEvent(t *testing.T) {
+func TestWriteEvents(t *testing.T) {
 	t.Parallel()
 
 	batch := &channel.Batch{
 		LSN:        "0/1A2B3C8",
 		CommitTime: time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC),
-		Changes: []channel.Change{{
-			Channel: "orders",
-			Event: change.Event{
-				Op: change.Insert, Schema: "public", Table: "orders",
-				New: map[string]any{"id": "7", "status": "two\nlines"},
-			},
-		}},
+		Changes: []channel.Change{
+			{Channel: "orders", Index: 0, Op: change.Insert,
+				PK: map[string]any{"id": "7"}, Row: map[string]any{"id": "7", "status": "two\nlines"}},
+			{Channel: "orders", Index: 2, Op: change.Update,
+				PK: map[string]any{"id": "8"}, OldPK: map[string]any{"id": "7"},
+				Row: map[string]any{"id": "8"}, Unchanged: []string{"notes"}},
+			{Channel: "orders", Index: 3, Op: change.Delete, PK: map[string]any{"id": "8"}},
+			{Channel: "orders", Index: 4, Op: change.Truncate},
+		},
 	}
 
 	var buf bytes.Buffer
-	if err := writeEvent(&buf, batch, batch.Changes); err != nil {
-		t.Fatalf("writeEvent: %v", err)
+	if err := writeEvents(&buf, batch, batch.Changes); err != nil {
+		t.Fatalf("writeEvents: %v", err)
 	}
 	// The newline inside the status is escaped by JSON, so the data stays
 	// on one line.
-	const want = "id: 0/1A2B3C8\n" +
-		`data: {"lsn":"0/1A2B3C8","commit_time":"2026-12-23T04:05:40Z","changes":[` +
-		`{"channel":"orders","op":"insert","schema":"public","table":"orders","new":{"id":"7","status":"two\nlines"}}]}` + "\n\n"
+	const at = `"commit_time":"2026-12-23T04:05:40Z"`
+	const want = "id: 0/1A2B3C8:0\nevent: insert\n" +
+		`data: {"channel":"orders","pk":{"id":"7"},"row":{"id":"7","status":"two\nlines"},` + at + "}\n\n" +
+		"id: 0/1A2B3C8:2\nevent: update\n" +
+		`data: {"channel":"orders","pk":{"id":"8"},"old_pk":{"id":"7"},"row":{"id":"8"},"unchanged":["notes"],` + at + "}\n\n" +
+		"id: 0/1A2B3C8:3\nevent: delete\n" +
+		`data: {"channel":"orders","pk":{"id":"8"},` + at + "}\n\n" +
+		"id: 0/1A2B3C8:4\nevent: reset\n" +
+		`data: {"channel":"orders",` + at + "}\n\n"
 	if got := buf.String(); got != want {
-		t.Errorf("event =\n%q\nwant\n%q", got, want)
+		t.Errorf("events =\n%s\nwant\n%s", got, want)
 	}
 }
 
-func TestWriteEventEncodeError(t *testing.T) {
+func TestWriteEventsEncodeError(t *testing.T) {
 	t.Parallel()
 
-	batch := &channel.Batch{Changes: []channel.Change{{Event: change.Event{New: map[string]any{"bad": make(chan int)}}}}}
-	var buf bytes.Buffer
-	err := writeEvent(&buf, batch, batch.Changes)
-	if !errors.Is(err, errEncode) {
-		t.Fatalf("error = %v, want errEncode", err)
-	}
-	if buf.Len() != 0 {
-		t.Errorf("wrote %q for a transaction that cannot be encoded, want nothing", buf.String())
+	good := channel.Change{Channel: "orders", Op: change.Insert, Row: map[string]any{"id": "1"}}
+	for name, bad := range map[string]channel.Change{
+		"value":     {Channel: "orders", Op: change.Insert, Row: map[string]any{"bad": make(chan int)}},
+		"operation": {Channel: "orders", Op: "merge"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			// The good change comes first: nothing may be written, not
+			// even it, when a later change cannot be encoded.
+			changes := []channel.Change{good, bad}
+			var buf bytes.Buffer
+			err := writeEvents(&buf, &channel.Batch{LSN: "0/1"}, changes)
+			if !errors.Is(err, errEncode) {
+				t.Fatalf("error = %v, want errEncode", err)
+			}
+			if buf.Len() != 0 {
+				t.Errorf("wrote %q for a transaction that cannot be encoded, want nothing", buf.String())
+			}
+		})
 	}
 }
 
@@ -322,46 +344,52 @@ func TestHandlerStreamsTransactions(t *testing.T) {
 	// The client already has its headers, so it is subscribed: transactions
 	// sent from now on must arrive, in order.
 	for _, lsn := range []string{"0/100", "0/200"} {
-		f.send(t, insert(lsn, "orders"))
-		if got, want := s.next(t), "id: "+lsn; got != want {
-			t.Fatalf("line = %q, want %q", got, want)
-		}
-		if got := s.next(t); !strings.HasPrefix(got, `data: {"lsn":"`+lsn+`"`) {
-			t.Fatalf("line = %q, want the transaction's data", got)
-		}
-		if got := s.next(t); got != "" {
-			t.Fatalf("line = %q, want the blank line that ends the event", got)
+		f.send(t, insert(lsn, "users"))
+		for _, want := range []string{
+			"id: " + lsn + ":0",
+			"event: insert",
+			`data: {"channel":"users","pk":{"id":"7"},"row":{"id":"7","name":"x"},"commit_time":"2026-12-23T04:05:40Z"}`,
+			"", // the blank line that ends the event
+		} {
+			if got := s.next(t); got != want {
+				t.Fatalf("line = %q, want %q", got, want)
+			}
 		}
 	}
 }
 
-// nextEvent reads one event and returns its id and decoded data.
-func (s *stream) nextEvent(t *testing.T) (id string, msg message) {
+// received is one event as a client receives it.
+type received struct {
+	id, name string
+	data     struct {
+		Channel string         `json:"channel"`
+		PK      map[string]any `json:"pk"`
+		Row     map[string]any `json:"row"`
+	}
+}
+
+// nextEvent reads one event.
+func (s *stream) nextEvent(t *testing.T) received {
 	t.Helper()
-	id, ok := strings.CutPrefix(s.next(t), "id: ")
-	if !ok {
+	var ev received
+	var ok bool
+	if ev.id, ok = strings.CutPrefix(s.next(t), "id: "); !ok {
 		t.Fatal("want an event's id line")
+	}
+	if ev.name, ok = strings.CutPrefix(s.next(t), "event: "); !ok {
+		t.Fatal("want an event's event line")
 	}
 	data, ok := strings.CutPrefix(s.next(t), "data: ")
 	if !ok {
 		t.Fatal("want an event's data line")
 	}
-	if err := json.Unmarshal([]byte(data), &msg); err != nil {
+	if err := json.Unmarshal([]byte(data), &ev.data); err != nil {
 		t.Fatalf("decode %s: %v", data, err)
 	}
 	if blank := s.next(t); blank != "" {
 		t.Fatalf("line = %q, want the blank line that ends the event", blank)
 	}
-	return id, msg
-}
-
-// channelsOf returns the channel of each change in msg, in order.
-func channelsOf(msg message) []string {
-	var names []string
-	for _, c := range msg.Changes {
-		names = append(names, c.Channel)
-	}
-	return names
+	return ev
 }
 
 func TestHandlerSendsAllChannelsByDefault(t *testing.T) {
@@ -371,18 +399,19 @@ func TestHandlerSendsAllChannelsByDefault(t *testing.T) {
 	s := f.open(t)
 	f.send(t, insert("0/100", "orders"))
 
-	_, msg := s.nextEvent(t)
-	// Both channels on orders, each with only its own columns.
-	if got := channelsOf(msg); !slices.Equal(got, []string{"order_ids", "orders"}) {
-		t.Fatalf("channels = %v, want [order_ids orders]", got)
-	}
-	for _, c := range msg.Changes {
-		want := map[string]any{"id": "7", "status": "paid"}
-		if c.Channel == "order_ids" {
-			want = map[string]any{"id": "7"}
-		}
-		if !maps.Equal(c.New, want) {
-			t.Errorf("%s: new = %v, want %v", c.Channel, c.New, want)
+	// Both channels on orders, each with only its own columns. They share
+	// the change's position, so their ids are the same.
+	for _, want := range []struct {
+		channel string
+		row     map[string]any
+	}{
+		{"order_ids", map[string]any{"id": "7"}},
+		{"orders", map[string]any{"id": "7", "status": "paid"}},
+	} {
+		ev := s.nextEvent(t)
+		if ev.id != "0/100:0" || ev.data.Channel != want.channel || !maps.Equal(ev.data.Row, want.row) {
+			t.Errorf("event %s on %s with row %v, want 0/100:0 on %s with row %v",
+				ev.id, ev.data.Channel, ev.data.Row, want.channel, want.row)
 		}
 	}
 }
@@ -395,12 +424,13 @@ func TestHandlerSendsOnlyRequestedChannels(t *testing.T) {
 	s := f.openURL(t, f.url+"?channels="+url.QueryEscape("users, users")+"&channels=order_ids")
 
 	f.send(t, insert("0/100", "orders"))
-	if _, msg := s.nextEvent(t); !slices.Equal(channelsOf(msg), []string{"order_ids"}) {
-		t.Errorf("channels = %v, want [order_ids]", channelsOf(msg))
+	if ev := s.nextEvent(t); ev.data.Channel != "order_ids" {
+		t.Errorf("channel = %s, want order_ids", ev.data.Channel)
 	}
 	f.send(t, insert("0/200", "users"))
-	if _, msg := s.nextEvent(t); !slices.Equal(channelsOf(msg), []string{"users"}) {
-		t.Errorf("channels = %v, want [users]", channelsOf(msg))
+	// The orders channel's event for 0/100 would come first.
+	if ev := s.nextEvent(t); ev.id != "0/200:0" || ev.data.Channel != "users" {
+		t.Errorf("event %s on %s, want 0/200:0 on users", ev.id, ev.data.Channel)
 	}
 }
 
@@ -412,8 +442,8 @@ func TestHandlerSkipsTransactionsOnOtherChannels(t *testing.T) {
 	f.send(t, insert("0/100", "orders")) // not for this client
 	f.send(t, insert("0/200", "users"))
 
-	if id, _ := s.nextEvent(t); id != "0/200" {
-		t.Errorf("first event id = %s, want 0/200: nothing is sent for other channels", id)
+	if ev := s.nextEvent(t); ev.id != "0/200:0" {
+		t.Errorf("first event id = %s, want 0/200:0: nothing is sent for other channels", ev.id)
 	}
 }
 
@@ -472,7 +502,7 @@ func TestHandlerOverHTTP2(t *testing.T) {
 	}
 	f.send(t, insert("0/100", "orders"))
 	deadline := time.Now().Add(time.Second)
-	for line := s.next(t); line != "id: 0/100"; line = s.next(t) {
+	for line := s.next(t); line != "id: 0/100:0"; line = s.next(t) {
 		if line != ": ping" && line != "" {
 			t.Fatalf("line = %q, want pings until the event", line)
 		}

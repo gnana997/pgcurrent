@@ -97,9 +97,15 @@ channels:
 
 Several channels can share a table, each with its own columns. Columns must
 be listed: a column added to the table later is never sent until it is
-added here. At startup, pgcurrent checks each channel's table is in the
-publication and each of its columns is published, and refuses to start,
-listing every problem, if not.
+added here. Events identify rows by their primary key, so the table needs
+one, and the columns must include it.
+
+At startup, pgcurrent checks each channel against the database:
+- its table is in the publication and has a primary key;
+- its replica identity is `DEFAULT` or `FULL`, so deletes carry the key;
+- each of its columns is published.
+
+If any check fails, it refuses to start and lists every problem.
 
 ## Streaming events
 
@@ -109,26 +115,48 @@ channels as
 in commit order. Without `channels`, the client receives every channel; an
 unknown channel name is answered with `400 Bad Request`.
 
-Each transaction with changes on the client's channels is one event:
+Each change is one event, named after what happened:
 
 ```
-id: 0/19F64B0
-data: {"lsn":"0/19F64B0","commit_time":"2026-12-23T12:15:25.808694Z","changes":[{"channel":"order_status","op":"update","schema":"public","table":"orders","new":{"id":"2","status":"shipped","updated_at":"2026-12-23T12:15:25.80672Z"}}]}
+id: 0/1D79C18:0
+event: update
+data: {"channel":"order_status","pk":{"id":"7"},"old_pk":{"id":"6"},"row":{"id":"7","status":"paid","updated_at":"2026-12-23T15:49:47.113051Z"},"commit_time":"2026-12-23T15:49:47.117139Z"}
 
 ```
 
-The event ID is the transaction's `lsn`. Each change has the
-[event fields](#output) plus `channel`, and holds only that channel's
-columns; a change on a table with several requested channels appears once
+| Event    | Sent when | Data |
+|----------|-----------|------|
+| `insert` | a row is inserted | `pk` and `row` |
+| `update` | a row is updated | `pk` and `row`; `old_pk` if the key changed; `unchanged` if some columns were not sent |
+| `delete` | a row is deleted | `pk` |
+| `reset`  | the table is truncated: discard every row of the channel | nothing more |
+
+Every event's data has:
+- `channel`;
+- `commit_time`, the time its transaction was committed.
+
+`row` holds only the channel's columns. For an update, PostgreSQL does not
+send a large (TOASTed) value that did not change, so `unchanged` names the
+columns missing from `row`: keep their previous values. Values follow the
+[data types](#data-types) rules.
+
+The event ID is the transaction's commit LSN and the change's position in
+the transaction, counted across all of its changes, so it is the same for
+every channel and client. A transaction's events are sent together, in
+order; a change on a table with several requested channels is sent once
 for each. In a browser:
 
 ```js
 const events = new EventSource("http://127.0.0.1:8080/events?channels=order_status");
-events.onmessage = (e) => {
-  const tx = JSON.parse(e.data);
-  for (const change of tx.changes) console.log(change.channel, change.op, change.new);
-};
+for (const name of ["insert", "update", "delete", "reset"]) {
+  events.addEventListener(name, (e) => {
+    const change = JSON.parse(e.data);
+    console.log(name, change.channel, change.pk, change.row);
+  });
+}
 ```
+
+Named events reach only listeners for their name, never `onmessage`.
 
 A client receives the transactions committed after it connects. When a stream
 is quiet, a `: ping` comment is sent every 15 seconds so that proxies keep the

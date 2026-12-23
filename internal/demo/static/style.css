@@ -8,7 +8,7 @@
   --insert: #1f7a4d;
   --update: #9a6700;
   --delete: #b42318;
-  --truncate: #5b5b66;
+  --reset: #5b5b66;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --rail: 8.5rem;
@@ -26,7 +26,7 @@
     --insert: #4cc38a;
     --update: #e0b44c;
     --delete: #f2726a;
-    --truncate: #a0a0ab;
+    --reset: #a0a0ab;
   }
 }
 
@@ -218,10 +218,15 @@ p.empty { margin-top: 0; margin-bottom: 0.25rem; }
 .op-insert .op { color: var(--insert); }
 .op-update .op { color: var(--update); }
 .op-delete .op { color: var(--delete); }
-.op-truncate .op { color: var(--truncate); }
+.op-reset .op { color: var(--reset); }
 
 .channel { font-weight: 600; }
-.table { margin-left: 0.75rem; color: var(--muted); }
+.key {
+  margin-left: 0.75rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+}
 
 /* Row values: column names in the interface face, values as data */
 

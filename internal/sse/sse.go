@@ -1,12 +1,15 @@
 // Package sse serves channel changes to browsers as Server-Sent Events.
 //
-// A client chooses channels with the channels query parameter. Each
-// transaction with changes on those channels is sent as one event: its
-// commit LSN as the event ID and its changes as JSON data. Browsers receive
-// them with EventSource, which reconnects by itself when a stream ends.
+// A client chooses channels with the channels query parameter. Each change
+// is one event, named after what happened (insert, update, delete or
+// reset), with JSON data and an ID giving its position: the transaction's
+// commit LSN and the change's index in it, as in "0/1A2B3C8:2". A
+// transaction's events are sent together. Browsers receive them with
+// EventSource, which reconnects by itself when a stream ends.
 package sse
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,7 +96,8 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch], channels *channel.
 					continue // nothing on this client's channels
 				}
 				setWriteDeadline(rc, writeTimeout)
-				if err = writeEvent(w, batch, changes); err == nil {
+				// All of a transaction's events, then one flush below.
+				if err = writeEvents(w, batch, changes); err == nil {
 					// Any event keeps the connection busy; a ping is only
 					// needed after heartbeat without one.
 					ticker.Reset(heartbeat)
@@ -170,37 +174,53 @@ func forClient(batch *channel.Batch, wanted map[string]bool) []channel.Change {
 	return changes
 }
 
-// message is the data of one event: a transaction's changes on the
-// client's channels.
-type message struct {
-	LSN        string    `json:"lsn"`
-	CommitTime time.Time `json:"commit_time"`
-	Changes    []event   `json:"changes"`
+// eventNames maps each operation to its event name. A truncate removes
+// every row, so the client is told to discard the channel's rows: reset.
+var eventNames = map[change.Op]string{
+	change.Insert:   "insert",
+	change.Update:   "update",
+	change.Delete:   "delete",
+	change.Truncate: "reset",
 }
 
-// event is a change with the channel it was delivered on. The embedded
-// Event's fields appear at the same level as channel in the JSON.
-type event struct {
-	Channel string `json:"channel"`
-	change.Event
+// eventData is the data of one event.
+type eventData struct {
+	Channel    string         `json:"channel"`
+	PK         map[string]any `json:"pk,omitempty"`
+	OldPK      map[string]any `json:"old_pk,omitempty"`
+	Row        map[string]any `json:"row,omitempty"`
+	Unchanged  []string       `json:"unchanged,omitempty"`
+	CommitTime time.Time      `json:"commit_time"`
 }
 
-// errEncode marks errors from encoding a transaction, as opposed to writing
-// it to the client.
-var errEncode = errors.New("encode transaction")
+// errEncode marks errors from encoding a change, as opposed to writing it
+// to the client.
+var errEncode = errors.New("encode change")
 
-// writeEvent writes changes, from batch, as one SSE event: the commit LSN
-// as the id and the changes as JSON data. JSON encoding never produces a
-// raw newline, which would end the data line early.
-func writeEvent(w io.Writer, batch *channel.Batch, changes []channel.Change) error {
-	msg := message{LSN: batch.LSN, CommitTime: batch.CommitTime, Changes: make([]event, len(changes))}
-	for i, c := range changes {
-		msg.Changes[i] = event{Channel: c.Channel, Event: c.Event}
+// writeEvents writes changes, from batch, as one SSE event each. They are
+// encoded first and written at once, so a change that cannot be encoded
+// leaves nothing half-written. JSON encoding never produces a raw newline,
+// which would end the data line early.
+func writeEvents(w io.Writer, batch *channel.Batch, changes []channel.Change) error {
+	var buf bytes.Buffer
+	for _, c := range changes {
+		name, ok := eventNames[c.Op]
+		if !ok {
+			return fmt.Errorf("%w: unknown operation %q", errEncode, c.Op)
+		}
+		data, err := json.Marshal(eventData{
+			Channel:    c.Channel,
+			PK:         c.PK,
+			OldPK:      c.OldPK,
+			Row:        c.Row,
+			Unchanged:  c.Unchanged,
+			CommitTime: batch.CommitTime,
+		})
+		if err != nil {
+			return fmt.Errorf("%w: %w", errEncode, err)
+		}
+		fmt.Fprintf(&buf, "id: %s:%d\nevent: %s\ndata: %s\n\n", batch.LSN, c.Index, name, data)
 	}
-	b, err := json.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("%w: %w", errEncode, err)
-	}
-	_, err = fmt.Fprintf(w, "id: %s\ndata: %s\n\n", batch.LSN, b)
+	_, err := w.Write(buf.Bytes())
 	return err
 }

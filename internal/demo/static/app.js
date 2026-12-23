@@ -1,4 +1,7 @@
-// Shows the transactions streamed from ./events as they arrive, newest first.
+// Shows the changes streamed from ./events as they arrive, grouped by
+// transaction, newest first. Each change is an event named after its
+// operation, with an ID of the transaction's LSN and the change's index in
+// it: events with the same LSN belong to the same transaction.
 //
 // Row values are data from the database: they are only ever inserted as
 // text, never as HTML.
@@ -61,25 +64,33 @@ function renderValues(row) {
   return dl;
 }
 
-function renderEvent(event) {
-  const table = event.schema + "." + event.table;
-  const li = el("li", "event op-" + event.op);
-  li.dataset.match = (event.channel + " " + table).toLowerCase();
+// keyText returns a primary key as text: "id 7", or "org 3, id 7".
+function keyText(key) {
+  return Object.entries(key)
+    .map(([name, value]) => name + " " + display(value).text)
+    .join(", ");
+}
+
+function renderChange(change) {
+  const li = el("li", "event op-" + change.op);
+  li.dataset.match = change.channel.toLowerCase();
 
   const head = el("div", "event-head");
-  head.append(el("span", "op", event.op), el("span", "channel", event.channel), el("span", "table", table));
+  head.append(el("span", "op", change.op), el("span", "channel", change.channel));
+  if (change.pk) head.append(el("span", "key", keyText(change.pk)));
   li.append(head);
 
-  if (event.new) li.append(renderValues(event.new));
-  if (event.old && event.op === "delete") {
-    li.append(renderValues(event.old));
-  } else if (event.old) {
+  if (change.row) li.append(renderValues(change.row));
+  if (change.old_pk) {
     const before = el("div", "before");
-    before.append(el("span", "", "before"), renderValues(event.old));
+    before.append(el("span", "", "key before"), renderValues(change.old_pk));
     li.append(before);
   }
-  if (event.unchanged && event.unchanged.length > 0) {
-    li.append(el("p", "note", "Not sent because unchanged: " + event.unchanged.join(", ")));
+  if (change.unchanged && change.unchanged.length > 0) {
+    li.append(el("p", "note", "Not sent because unchanged: " + change.unchanged.join(", ")));
+  }
+  if (change.op === "reset") {
+    li.append(el("p", "note", "The table was truncated: every row is gone."));
   }
   return li;
 }
@@ -91,29 +102,43 @@ function formatTime(iso) {
   return time + "." + String(date.getMilliseconds()).padStart(3, "0");
 }
 
+function changeCount(n) {
+  return n === 1 ? "1 change" : n + " changes";
+}
+
+// renderTransaction returns tx's article, and keeps it on tx so that changes
+// arriving later can be added to it.
 function renderTransaction(tx) {
   const article = el("article", "tx");
 
   const where = el("div", "where");
-  const time = el("time", "", formatTime(tx.commit_time));
-  time.dateTime = tx.commit_time;
-  time.title = tx.commit_time;
+  const time = el("time", "", formatTime(tx.commitTime));
+  time.dateTime = tx.commitTime;
+  time.title = tx.commitTime;
   where.append(el("span", "lsn", tx.lsn), time);
 
   const flow = el("div", "flow");
   const head = el("p", "tx-head");
-  const n = tx.changes.length;
-  head.append(el("span", "", n === 1 ? "1 change" : n + " changes"));
+  head.append(el("span", "", changeCount(tx.changes.length)));
   const events = el("ol", "events");
-  for (const event of tx.changes) events.append(renderEvent(event));
+  for (const change of tx.changes) events.append(renderChange(change));
   flow.append(head, events);
 
   article.append(where, flow);
+  tx.article = article;
   return article;
 }
 
-// Hides the changes, and the transactions left with none, whose channel and
-// table do not contain the filter text.
+// addChange adds a change to its transaction's article, already on the page.
+function addChange(tx, change) {
+  tx.article.querySelector(".events").append(renderChange(change));
+  tx.article.querySelector(".tx-head span").textContent = changeCount(tx.changes.length);
+  applyFilter(tx.article);
+  updateNoMatch();
+}
+
+// Hides the changes, and the transactions left with none, whose channel
+// does not contain the filter text.
 function applyFilter(article) {
   const filter = filterEl.value.trim().toLowerCase();
   let shown = 0;
@@ -169,23 +194,40 @@ source.onerror = () => {
   }
 };
 
-source.onmessage = (message) => {
-  let tx;
+// The newest transaction: { lsn, commitTime, changes, article }. Its article
+// is null until it is shown.
+let current = null;
+
+function receive(message) {
+  let change;
   try {
-    tx = JSON.parse(message.data, reviver);
+    change = JSON.parse(message.data, reviver);
   } catch {
     return;
   }
-  received++;
-  updateCount();
-  if (paused) {
-    held.push(tx);
-    if (held.length > MAX_HELD) held.shift();
-    updatePause();
-    return;
+  change.op = message.type;
+  const id = message.lastEventId;
+  const lsn = id.slice(0, id.lastIndexOf(":"));
+
+  if (current === null || current.lsn !== lsn) {
+    current = { lsn, commitTime: change.commit_time, changes: [], article: null };
+    received++;
+    updateCount();
+    if (paused) {
+      held.push(current);
+      if (held.length > MAX_HELD) held.shift();
+    }
   }
-  show(tx);
-};
+  current.changes.push(change);
+
+  if (current.article !== null) addChange(current, change);
+  else if (paused) updatePause();
+  else show(current);
+}
+
+for (const name of ["insert", "update", "delete", "reset"]) {
+  source.addEventListener(name, receive);
+}
 
 pauseEl.addEventListener("click", () => {
   paused = !paused;

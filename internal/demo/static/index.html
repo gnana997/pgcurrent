@@ -15,8 +15,8 @@
   <p class="count" id="count">0 transactions</p>
   <div class="controls">
     <label class="filter">
-      <span class="visually-hidden">Filter by channel or table</span>
-      <input id="filter" type="search" placeholder="Filter by channel or table" autocomplete="off" spellcheck="false">
+      <span class="visually-hidden">Filter by channel</span>
+      <input id="filter" type="search" placeholder="Filter by channel" autocomplete="off" spellcheck="false">
     </label>
     <button id="pause" type="button" aria-pressed="false">Pause</button>
     <button id="clear" type="button">Clear</button>
@@ -28,7 +28,7 @@
     <p>Waiting for the first committed transaction.</p>
     <p>Insert, update or delete a row in a published table and it appears here.</p>
   </div>
-  <p class="empty" id="no-match" hidden>No changes on a channel or table matching the filter.</p>
+  <p class="empty" id="no-match" hidden>No changes on a channel matching the filter.</p>
   <div class="current" id="transactions" aria-live="polite"></div>
 </main>
 </body>

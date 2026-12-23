@@ -94,7 +94,7 @@ type options struct {
 	tlsKey      string       // private key file for tlsCert
 	demo        bool         // serve the demo page at /
 	stdout      io.Writer    // if not nil, each transaction is also written here as one line of JSON
-	channels    *channel.Set // the channels clients can subscribe to
+	channels    *channel.Set // the channels clients can subscribe to; run adds their primary keys
 }
 
 // run loads the configuration, checks it against the database, listens on
@@ -118,7 +118,7 @@ func run(ctx context.Context, logger *slog.Logger, opts options) error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	if err := checkChannels(ctx, opts.dbURL, opts.publication, opts.channels); err != nil {
+	if opts.channels, err = checkChannels(ctx, opts.dbURL, opts.publication, opts.channels); err != nil {
 		_ = ln.Close()
 		return fmt.Errorf("check channels: %w", err)
 	}
@@ -126,13 +126,14 @@ func run(ctx context.Context, logger *slog.Logger, opts options) error {
 }
 
 // checkChannels verifies the channels against the database, over a
-// connection of its own that is closed before streaming starts.
-func checkChannels(ctx context.Context, dbURL, publication string, channels *channel.Set) error {
+// connection of its own that is closed before streaming starts, and returns
+// them with their tables' primary keys.
+func checkChannels(ctx context.Context, dbURL, publication string, channels *channel.Set) (*channel.Set, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, dbURL)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return nil, fmt.Errorf("connect: %w", err)
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 	return channel.Check(ctx, conn, publication, channels)
