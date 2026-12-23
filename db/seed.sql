@@ -7,6 +7,7 @@ CREATE TABLE orders (
     item       text          NOT NULL,
     status     text          NOT NULL DEFAULT 'pending',
     amount     numeric(10,2) NOT NULL,
+    meta       jsonb,
     updated_at timestamptz   NOT NULL DEFAULT now()
 );
 
@@ -14,11 +15,11 @@ CREATE TABLE orders (
 -- DEFAULT sends only the primary key; FULL sends the entire old row.
 ALTER TABLE orders REPLICA IDENTITY DEFAULT;
 
-INSERT INTO orders (user_id, item, status, amount) VALUES
-    ('alice', 'Mechanical keyboard', 'pending',   89.00),
-    ('alice', 'USB-C hub',           'shipped',   35.50),
-    ('bob',   'Monitor arm',         'pending',   49.99),
-    ('bob',   'Desk lamp',           'delivered', 22.00);
+INSERT INTO orders (user_id, item, status, amount, meta) VALUES
+    ('alice', 'Mechanical keyboard', 'pending',   89.00, '{"gift": true}'),
+    ('alice', 'USB-C hub',           'shipped',   35.50, NULL),
+    ('bob',   'Monitor arm',         'pending',   49.99, NULL),
+    ('bob',   'Desk lamp',           'delivered', 22.00, '{"tags": ["office"]}');
 
 -- Tables streamed by pgcurrent.
 CREATE PUBLICATION pgcurrent FOR TABLE orders;

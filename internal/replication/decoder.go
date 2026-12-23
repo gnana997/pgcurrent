@@ -1,6 +1,8 @@
 package replication
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -30,8 +32,11 @@ func newDecoder() *decoder {
 }
 
 // decodeValue converts a column value in text format to a Go value based on
-// the column's type OID, e.g. int8 to int64, numeric to pgtype.Numeric, jsonb
-// to map[string]any and arrays to []any.
+// the column's type OID, e.g. int8 to int64, numeric to pgtype.Numeric and
+// arrays to []any.
+//
+// json and jsonb values are returned unparsed as json.RawMessage, so their
+// numbers and key order reach clients exactly as Postgres sent them.
 //
 // Two results are normalized so that output does not depend on the host:
 //
@@ -41,8 +46,17 @@ func newDecoder() *decoder {
 // Types unknown to pgtype, such as enums, domains and extension types whose
 // OIDs are assigned at runtime, are returned as their text representation.
 //
-// TODO: elements of arrays (e.g. timestamptz[], uuid[]) are not normalized.
+// TODO: elements of arrays (e.g. timestamptz[], uuid[], jsonb[]) are not
+// normalized.
 func (d *decoder) decodeValue(oid uint32, data []byte) (any, error) {
+	switch oid {
+	case pgtype.JSONOID, pgtype.JSONBOID:
+		// The text is already valid JSON. Decoding it would turn numbers into
+		// float64 (losing precision) and reorder keys. data is copied because
+		// the result outlives the caller's buffer.
+		return json.RawMessage(bytes.Clone(data)), nil
+	}
+
 	typ, ok := d.types.TypeForOID(oid)
 	if !ok {
 		return string(data), nil

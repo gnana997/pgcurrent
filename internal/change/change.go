@@ -25,7 +25,8 @@ const (
 // Schema and Table.
 //
 // Values in New and Old are ready for encoding/json: int8 and numeric are
-// strings, and timestamptz values encode as RFC 3339 in UTC.
+// strings, timestamptz values encode as RFC 3339 in UTC, and json and jsonb
+// values are json.RawMessage holding the document as Postgres sent it.
 type Event struct {
 	Op        Op             `json:"op"`
 	Schema    string         `json:"schema"`

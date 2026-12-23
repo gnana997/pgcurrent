@@ -64,9 +64,17 @@ func TestDecodeValue(t *testing.T) {
 			check: marshalsTo("12345678901234567890.25"),
 		},
 		{
-			name: "jsonb stays structured",
-			oid:  pgtype.JSONBOID, text: `{"gift":true,"tags":["a"]}`,
-			check: equals(map[string]any{"gift": true, "tags": []any{"a"}}),
+			// Parsed into Go values, the id would become a float64 ending in
+			// ...992 and the price 1.1.
+			name: "jsonb is passed through verbatim",
+			oid:  pgtype.JSONBOID, text: `{"id": 9007199254740993, "price": 1.10}`,
+			check: marshalsTo(`{"id":9007199254740993,"price":1.10}`),
+		},
+		{
+			// A map would sort the keys.
+			name: "json keeps its key order",
+			oid:  pgtype.JSONOID, text: `{"b": 1, "a": 2}`,
+			check: marshalsTo(`{"b":1,"a":2}`),
 		},
 		{
 			name: "array stays structured",
@@ -99,6 +107,20 @@ func TestDecodeValue(t *testing.T) {
 			}
 			tt.check(t, got)
 		})
+	}
+}
+
+func TestDecodeValueCopiesJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, oid := range []uint32{pgtype.JSONOID, pgtype.JSONBOID} {
+		data := []byte(`{"a":1}`)
+		got, err := newDecoder().decodeValue(oid, data)
+		if err != nil {
+			t.Fatalf("decodeValue(%d): %v", oid, err)
+		}
+		data[2] = 'X' // the caller reuses its buffer
+		marshalsTo(`{"a":1}`)(t, got)
 	}
 }
 
