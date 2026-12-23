@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -39,13 +40,16 @@ func TestStreamIntegration(t *testing.T) {
 	logs := newRecordingHandler()
 	logger := slog.New(logs)
 
+	// Unbuffered, so a transaction counts as delivered only when the test
+	// receives it.
+	txs := make(chan *change.Transaction)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- Stream(ctx, logger, Config{
 			DatabaseURL:    dsn,
 			SlotName:       slot,
 			StatusInterval: time.Second,
-		})
+		}, txs)
 	}()
 
 	logs.waitFor(t, "streaming started", 10*time.Second)
@@ -71,11 +75,41 @@ func TestStreamIntegration(t *testing.T) {
 		}
 	})
 
-	// The insert's transaction is logged once its COMMIT has arrived.
-	logs.waitFor(t, "transaction", 10*time.Second)
+	// Hold the consumer back for a few status intervals. The transaction
+	// has been received but not delivered, so it must not be confirmed.
+	time.Sleep(3 * time.Second)
+	var heldLSN string
+	if err := db.QueryRow(ctx,
+		`SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1`,
+		slot).Scan(&heldLSN); err != nil {
+		t.Fatalf("read confirmed position: %v", err)
+	}
 
-	// With a 1s interval, a status update must follow shortly.
-	logs.waitFor(t, "sent status update", 5*time.Second)
+	tx := waitForInsert(t, txs, item, 10*time.Second)
+	var early bool
+	if err := db.QueryRow(ctx, `SELECT $1::pg_lsn >= $2::pg_lsn`, heldLSN, tx.LSN).Scan(&early); err != nil {
+		t.Fatalf("compare positions: %v", err)
+	}
+	if early {
+		t.Errorf("slot confirmed %s before the transaction at %s was delivered", heldLSN, tx.LSN)
+	}
+	if len(tx.Events) != 1 {
+		t.Errorf("transaction has %d events, want 1", len(tx.Events))
+	}
+	if tx.XID == 0 || tx.LSN == "" || tx.CommitTime.IsZero() {
+		t.Errorf("transaction is missing commit details: xid=%d lsn=%q commit_time=%s",
+			tx.XID, tx.LSN, tx.CommitTime)
+	}
+
+	// Once delivered, the transaction is confirmed to the server with the
+	// next status update (at most 1s later).
+	waitUntil(t, 5*time.Second, func() bool {
+		var confirmed bool
+		err := db.QueryRow(context.Background(),
+			`SELECT confirmed_flush_lsn >= $1::pg_lsn FROM pg_replication_slots WHERE slot_name = $2`,
+			tx.LSN, slot).Scan(&confirmed)
+		return err == nil && confirmed
+	}, "slot %q did not confirm the delivered transaction at %s", slot, tx.LSN)
 
 	// Cancelling the context stops Stream with context.Canceled.
 	cancel()
@@ -88,6 +122,8 @@ func TestStreamIntegration(t *testing.T) {
 		t.Fatal("Stream did not return after cancel")
 	}
 
+	waitClosed(t, txs, 5*time.Second)
+
 	// The temporary slot is dropped once the connection closes.
 	waitUntil(t, 5*time.Second, func() bool {
 		var n int
@@ -95,6 +131,47 @@ func TestStreamIntegration(t *testing.T) {
 			`SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&n)
 		return err == nil && n == 0
 	}, "temporary slot %q was not dropped", slot)
+}
+
+// waitForInsert receives transactions from txs until one inserts an order
+// with the given item, and returns it. Transactions from other activity on
+// the database are skipped.
+func waitForInsert(t *testing.T, txs <-chan *change.Transaction, item string, timeout time.Duration) *change.Transaction {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case tx, ok := <-txs:
+			if !ok {
+				t.Fatal("transaction channel closed before the insert arrived")
+			}
+			for _, ev := range tx.Events {
+				if ev.Op == change.Insert && ev.Table == "orders" && ev.New["item"] == item {
+					return tx
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out after %s waiting for the insert of %q", timeout, item)
+		}
+	}
+}
+
+// waitClosed drains txs until it is closed, failing the test if that does
+// not happen within timeout. Transactions from other database activity may
+// still be buffered.
+func waitClosed(t *testing.T, txs <-chan *change.Transaction, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case _, ok := <-txs:
+			if !ok {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("transaction channel still open %s after Stream returned", timeout)
+		}
+	}
 }
 
 // recordingHandler is a slog.Handler that forwards every record's message to

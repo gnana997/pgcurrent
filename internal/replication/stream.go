@@ -13,13 +13,13 @@ package replication
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -74,9 +74,15 @@ func (c *Config) validate() error {
 }
 
 // Stream opens a replication connection, starts streaming from the current
-// end of WAL and logs every decoded message. It returns ctx.Err() when ctx is
+// end of WAL and sends each committed transaction to out. When the consumer
+// is not ready, Stream waits and the server retains the WAL in the meantime.
+// Stream closes out when it returns. It returns ctx.Err() when ctx is
 // cancelled, or the first error encountered.
-func Stream(ctx context.Context, logger *slog.Logger, cfg Config) error {
+func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *change.Transaction) error {
+	// Stream is the only sender on out, so it closes it, on every return
+	// path. A consumer ranging over out stops once Stream has returned.
+	defer close(out)
+
 	cfg.setDefaults()
 	if err := cfg.validate(); err != nil {
 		return err
@@ -130,32 +136,49 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config) error {
 	}
 	logger.Info("streaming started", "from", sys.XLogPos)
 
-	return receiveLoop(ctx, logger, conn, sys.XLogPos, cfg.StatusInterval)
+	return receiveLoop(ctx, logger, conn, sys.XLogPos, cfg.StatusInterval, out)
 }
 
-// receiveLoop reads messages until ctx is cancelled or an error occurs.
+// receiveLoop reads messages until ctx is cancelled or an error occurs, and
+// sends each completed transaction to out.
 //
 // ReceiveMessage blocks until the server sends something, which on an idle
 // database can take longer than wal_sender_timeout. Each receive therefore
 // waits at most until the next status update is due; a timeout is not an
 // error, it just gives the loop a chance to report its position.
 func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
-	startLSN pglogrepl.LSN, interval time.Duration) error {
+	startLSN pglogrepl.LSN, interval time.Duration, out chan<- *change.Transaction) error {
 
-	// clientXLogPos is the position up to which all WAL has been received.
-	clientXLogPos := startLSN
+	// received is the position up to which WAL has been read from the
+	// connection. delivered is the end of the last transaction handed to the
+	// consumer; the server may discard WAL before it, so it only moves once
+	// a transaction is safely delivered.
+	received, delivered := startLSN, startLSN
 	nextStatusDeadline := time.Now().Add(interval)
 	asm := &assembler{dec: newDecoder()}
 
+	// sendStatus reports both positions to the server. It is a closure, so
+	// it always sees the current values of received and delivered, including
+	// when deliver calls it while waiting for the consumer.
+	sendStatus := func() error {
+		err := pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
+			WALWritePosition: received,
+			WALFlushPosition: delivered, // what logical replication treats as confirmed
+			WALApplyPosition: delivered,
+		})
+		if err != nil {
+			return fmt.Errorf("send status update: %w", err)
+		}
+		logger.Debug("sent status update", "received", received, "delivered", delivered)
+		nextStatusDeadline = time.Now().Add(interval)
+		return nil
+	}
+
 	for {
 		if !time.Now().Before(nextStatusDeadline) {
-			err := pglogrepl.SendStandbyStatusUpdate(ctx, conn,
-				pglogrepl.StandbyStatusUpdate{WALWritePosition: clientXLogPos})
-			if err != nil {
-				return fmt.Errorf("send status update: %w", err)
+			if err := sendStatus(); err != nil {
+				return err
 			}
-			logger.Debug("sent status update", "position", clientXLogPos)
-			nextStatusDeadline = time.Now().Add(interval)
 		}
 
 		recvCtx, cancel := context.WithDeadline(ctx, nextStatusDeadline)
@@ -197,10 +220,22 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				if err != nil {
 					return fmt.Errorf("parse xlogdata: %w", err)
 				}
-				if err := logMessage(logger, asm, xld.WALData); err != nil {
+				received = xld.WALStart + pglogrepl.LSN(len(xld.WALData))
+
+				tx, end, err := handleMessage(logger, asm, xld.WALData)
+				if err != nil {
 					return err
 				}
-				clientXLogPos = xld.WALStart + pglogrepl.LSN(len(xld.WALData))
+				if tx != nil {
+					if err := deliver(ctx, out, tx, interval, sendStatus); err != nil {
+						return err
+					}
+				}
+				// Also reached for empty transactions: nothing to deliver,
+				// but their WAL is no longer needed.
+				if end != 0 {
+					delivered = end
+				}
 
 			default:
 				logger.Warn("unknown replication message", "type", string(msg.Data[0]))
@@ -212,13 +247,14 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	}
 }
 
-// logMessage parses one pgoutput message, feeds it to asm and logs each
-// completed transaction. Transaction boundaries and table definitions are
-// logged at debug level.
-func logMessage(logger *slog.Logger, asm *assembler, walData []byte) error {
+// handleMessage parses one pgoutput message and feeds it to asm. On COMMIT it
+// returns the completed transaction (nil if it was empty) and the
+// transaction's end position; otherwise both are zero.
+func handleMessage(logger *slog.Logger, asm *assembler, walData []byte) (*change.Transaction, pglogrepl.LSN, error) {
+	var endLSN pglogrepl.LSN
 	m, err := pglogrepl.Parse(walData)
 	if err != nil {
-		return fmt.Errorf("parse pgoutput message: %w", err)
+		return nil, 0, fmt.Errorf("parse pgoutput message: %w", err)
 	}
 
 	switch m := m.(type) {
@@ -226,6 +262,7 @@ func logMessage(logger *slog.Logger, asm *assembler, walData []byte) error {
 		logger.Debug("begin", "xid", m.Xid, "lsn", m.FinalLSN.String(),
 			"commitTime", m.CommitTime.UTC())
 	case *pglogrepl.CommitMessage:
+		endLSN = m.TransactionEndLSN
 		logger.Debug("commit", "lsn", m.CommitLSN.String(),
 			"endLSN", m.TransactionEndLSN.String())
 	case *pglogrepl.RelationMessage:
@@ -235,17 +272,10 @@ func logMessage(logger *slog.Logger, asm *assembler, walData []byte) error {
 
 	tx, err := asm.add(m)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	if tx == nil {
-		return nil // still inside a transaction, or it was empty
-	}
-	b, err := json.Marshal(tx)
-	if err != nil {
-		return fmt.Errorf("encode transaction: %w", err)
-	}
-	logger.Info("transaction", "data", string(b))
-	return nil
+
+	return tx, endLSN, nil
 }
 
 // replicationConnConfig parses connString, in either URL or keyword/value

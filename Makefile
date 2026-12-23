@@ -14,7 +14,7 @@ psql:             ## open psql as the admin user
 	docker compose exec postgres psql -U postgres -d app
 
 run:              ## run pgcurrent (ARGS=-v for keepalive logs)
-	go run ./cmd/pgcurrent $(ARGS)
+	@go run ./cmd/pgcurrent $(ARGS)
 
 build:
 	go build -o bin/pgcurrent ./cmd/pgcurrent

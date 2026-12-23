@@ -1,9 +1,14 @@
 package replication
 
 import (
+	"encoding/binary"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gnana997/pgcurrent/internal/change"
+	"github.com/jackc/pglogrepl"
 )
 
 func TestReplicationConnConfig(t *testing.T) {
@@ -146,5 +151,86 @@ func TestConfigValidate(t *testing.T) {
 				t.Fatalf("error = %q, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestStreamClosesOutOnError(t *testing.T) {
+	t.Parallel()
+
+	out := make(chan *change.Transaction)
+	// An invalid slot name fails before any connection is made.
+	err := Stream(t.Context(), slog.New(slog.DiscardHandler), Config{SlotName: "Bad-Name"}, out)
+	if err == nil {
+		t.Fatal("Stream with an invalid slot name returned nil")
+	}
+	select {
+	case _, ok := <-out:
+		if ok {
+			t.Error("received a transaction, want out closed")
+		}
+	case <-time.After(time.Second):
+		t.Error("out is still open after Stream returned")
+	}
+}
+
+// beginData and commitData encode pgoutput BEGIN and COMMIT messages as they
+// arrive in the WAL stream. Commit times are zero (2000-01-01).
+func beginData(xid uint32, finalLSN pglogrepl.LSN) []byte {
+	b := []byte{'B'}
+	b = binary.BigEndian.AppendUint64(b, uint64(finalLSN))
+	b = binary.BigEndian.AppendUint64(b, 0) // commit time
+	return binary.BigEndian.AppendUint32(b, xid)
+}
+
+func commitData(commitLSN, endLSN pglogrepl.LSN) []byte {
+	b := []byte{'C', 0} // type, flags
+	b = binary.BigEndian.AppendUint64(b, uint64(commitLSN))
+	b = binary.BigEndian.AppendUint64(b, uint64(endLSN))
+	return binary.BigEndian.AppendUint64(b, 0) // commit time
+}
+
+func TestHandleMessage(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.DiscardHandler)
+	asm := &assembler{dec: newDecoder()}
+
+	step := func(name string, data []byte) (*change.Transaction, pglogrepl.LSN) {
+		t.Helper()
+		tx, end, err := handleMessage(logger, asm, data)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return tx, end
+	}
+
+	// BEGIN completes nothing and carries no end position.
+	if tx, end := step("begin", beginData(1, 0x100)); tx != nil || end != 0 {
+		t.Errorf("begin = (%v, %s), want (nil, 0/0)", tx, end)
+	}
+
+	// An empty transaction has nothing to deliver, but its end position is
+	// still returned so the caller can confirm it.
+	if tx, end := step("empty commit", commitData(0x100, 0x130)); tx != nil || end != 0x130 {
+		t.Errorf("empty commit = (%v, %s), want (nil, 0/130)", tx, end)
+	}
+
+	// A transaction with changes is returned with its end position.
+	step("begin", beginData(2, 0x200))
+	for _, m := range []pglogrepl.Message{ordersRelation(), insertOrder("7")} {
+		if _, err := asm.add(m); err != nil {
+			t.Fatalf("add %T: %v", m, err)
+		}
+	}
+	tx, end := step("commit", commitData(0x200, 0x230))
+	if tx == nil || tx.XID != 2 || len(tx.Events) != 1 {
+		t.Errorf("commit returned transaction %+v, want xid 2 with 1 event", tx)
+	}
+	if end != 0x230 {
+		t.Errorf("commit end = %s, want 0/230", end)
+	}
+
+	if _, _, err := handleMessage(logger, asm, []byte{'?'}); err == nil {
+		t.Error("unknown message type: got nil error")
 	}
 }

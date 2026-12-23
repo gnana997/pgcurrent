@@ -17,6 +17,7 @@ Server-Sent Events, built on PostgreSQL logical replication.
 ```bash
 make db-up        # start PostgreSQL 17 with logical replication and sample data
 make run          # run pgcurrent (ARGS=-v also logs keepalives and status updates)
+                  # each committed transaction is one JSON line on stdout; logs go to stderr
 make changes      # in another terminal: apply sample inserts, updates and deletes
 ```
 
