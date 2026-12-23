@@ -1,6 +1,7 @@
 // Command pgcurrent streams committed Postgres transactions to clients as
 // Server-Sent Events at GET /events, over HTTP or, with -tls-cert and
-// -tls-key, HTTPS. With -stdout, it also writes them to standard output as
+// -tls-key, HTTPS. A page at / shows the stream live in a browser. With
+// -stdout, it also writes transactions to standard output as
 // newline-delimited JSON. Logs go to standard error.
 package main
 
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gnana997/pgcurrent/internal/change"
+	"github.com/gnana997/pgcurrent/internal/demo"
 	"github.com/gnana997/pgcurrent/internal/hub"
 	"github.com/gnana997/pgcurrent/internal/replication"
 	"github.com/gnana997/pgcurrent/internal/sse"
@@ -49,6 +51,7 @@ func main() {
 	flag.StringVar(&opts.tlsKey, "tls-key", os.Getenv("PGCURRENT_TLS_KEY"),
 		"PEM private key file for -tls-cert")
 	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the temporary replication slot")
+	flag.BoolVar(&opts.demo, "demo", true, "serve a page at / that shows the stream live; -demo=false to turn it off")
 	stdout := flag.Bool("stdout", false, "also write each transaction to stdout as one line of JSON")
 	verbose := flag.Bool("v", false, "verbose: also log keepalives, status updates and client connections")
 	flag.Parse()
@@ -80,6 +83,7 @@ type options struct {
 	slot    string
 	tlsCert string    // certificate file; HTTPS is served when set
 	tlsKey  string    // private key file for tlsCert
+	demo    bool      // serve the demo page at /
 	stdout  io.Writer // if not nil, each transaction is also written here as one line of JSON
 }
 
@@ -144,6 +148,9 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /events", sse.Handler(logger, h, heartbeat))
+	if opts.demo {
+		mux.Handle("GET /", demo.Handler())
+	}
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second, // a client must send its request promptly
@@ -169,7 +176,11 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 			serveErr <- srv.Serve(ln)
 		}
 	}()
-	logger.Info("serving events", "url", scheme+"://"+ln.Addr().String()+"/events")
+	base := scheme + "://" + ln.Addr().String()
+	logger.Info("serving events", "url", base+"/events")
+	if opts.demo {
+		logger.Info("serving demo page", "url", base+"/")
+	}
 
 	txs := make(chan *change.Transaction, 64)
 	streamErr := make(chan error, 1)

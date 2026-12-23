@@ -20,7 +20,8 @@ make run          # serve the stream at http://127.0.0.1:8080/events
 make changes      # in another terminal: apply sample inserts, updates and deletes
 ```
 
-Watch the stream with `curl -N http://127.0.0.1:8080/events`, or pass flags
+Open http://127.0.0.1:8080/ to watch the changes arrive in a browser, or
+`curl -N http://127.0.0.1:8080/events` for the raw stream. Pass flags
 with `ARGS`, e.g. `make run ARGS="-stdout -v"`. Logs go to stderr.
 
 Other targets:
@@ -53,6 +54,7 @@ pgcurrent [flags]
 | `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
 | `-tls-cert` | `$PGCURRENT_TLS_CERT` | PEM certificate file, with any intermediate certificates; serves HTTPS when set with `-tls-key` |
 | `-tls-key`  | `$PGCURRENT_TLS_KEY`  | PEM private key file for `-tls-cert` |
+| `-demo`   | on  | serve a page at `/` that shows the stream live; `-demo=false` turns it off |
 | `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)) |
 | `-v`      | off | also log keepalives, status updates and client connections |
 

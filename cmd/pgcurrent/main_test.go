@@ -48,6 +48,45 @@ func silentDB(t *testing.T) string {
 	return "postgres://pgcurrent@" + db.Addr().String() + "/app?sslmode=disable"
 }
 
+func TestServeDemoPage(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		demo bool
+		want int
+	}{
+		{demo: true, want: http.StatusOK},
+		{demo: false, want: http.StatusNotFound},
+	} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		dbURL := silentDB(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		served := make(chan error, 1)
+		go func() {
+			served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil, options{dbURL: dbURL, demo: tc.demo})
+		}()
+
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			t.Fatalf("demo=%v: GET /: %v", tc.demo, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("demo=%v: GET / status = %d, want %d", tc.demo, resp.StatusCode, tc.want)
+		}
+
+		cancel()
+		select {
+		case <-served:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("demo=%v: serve did not return within 5s of cancel", tc.demo)
+		}
+	}
+}
+
 // TestServeReturnsHTTPServerError checks that serve stops replication and
 // returns the error when the HTTP server fails.
 func TestServeReturnsHTTPServerError(t *testing.T) {
