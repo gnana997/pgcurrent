@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gnana997/pgcurrent/internal/change"
 )
@@ -70,8 +71,9 @@ func match(t *testing.T, s *Set, x *Index, tx *change.Transaction) map[uint64][]
 		if _, dup := got[id]; dup {
 			t.Errorf("subscriber %d sent two batches for one transaction", id)
 		}
-		if b.LSN != tx.LSN {
-			t.Errorf("batch LSN = %s, want %s", b.LSN, tx.LSN)
+		if b.XID != tx.XID || b.LSN != tx.LSN || !b.CommitTime.Equal(tx.CommitTime) {
+			t.Errorf("batch of transaction %d at %s, %v; want %d at %s, %v",
+				b.XID, b.LSN, b.CommitTime, tx.XID, tx.LSN, tx.CommitTime)
 		}
 		for _, c := range b.Changes {
 			got[id] = append(got[id], fmt.Sprintf("%s %s %v %v", c.Op, c.Channel, c.PK, c.Row))
@@ -84,7 +86,7 @@ func tx(events ...change.Event) *change.Transaction {
 	for i := range events {
 		events[i].Schema = "public"
 	}
-	return &change.Transaction{LSN: "0/100", Events: events}
+	return &change.Transaction{XID: 7, LSN: 0x100, CommitTime: time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC), Events: events}
 }
 
 func wantMatch(t *testing.T, got, want map[uint64][]string) {

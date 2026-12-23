@@ -42,7 +42,7 @@ type Event struct {
 // were made.
 type Transaction struct {
 	XID        uint32    `json:"xid"`
-	LSN        string    `json:"lsn"` // commit position, e.g. "0/1A2B3C8"
+	LSN        LSN       `json:"lsn"` // the commit record's position
 	CommitTime time.Time `json:"commit_time"`
 	Events     []Event   `json:"events"`
 }

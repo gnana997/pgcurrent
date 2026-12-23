@@ -9,7 +9,8 @@ import (
 
 // Batch is a committed transaction's changes, matched to channels.
 type Batch struct {
-	LSN        string // commit position, e.g. "0/1A2B3C8"
+	XID        uint32     // the transaction's ID, as the replication stream reports it
+	LSN        change.LSN // the commit record's position
 	CommitTime time.Time
 	Changes    []Change // in commit order
 }
@@ -64,7 +65,7 @@ func (s *Set) Route(tx *change.Transaction) *Batch {
 	if len(changes) == 0 {
 		return nil
 	}
-	return &Batch{LSN: tx.LSN, CommitTime: tx.CommitTime, Changes: changes}
+	return &Batch{XID: tx.XID, LSN: tx.LSN, CommitTime: tx.CommitTime, Changes: changes}
 }
 
 // change returns ev, the transaction's change at index i, as the channel

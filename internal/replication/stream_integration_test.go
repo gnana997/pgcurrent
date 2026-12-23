@@ -89,7 +89,7 @@ func TestStreamIntegration(t *testing.T) {
 
 	tx := waitForInsert(t, txs, item, 10*time.Second)
 	var early bool
-	if err := db.QueryRow(ctx, `SELECT $1::pg_lsn >= $2::pg_lsn`, heldLSN, tx.LSN).Scan(&early); err != nil {
+	if err := db.QueryRow(ctx, `SELECT $1::pg_lsn >= $2::pg_lsn`, heldLSN, tx.LSN.String()).Scan(&early); err != nil {
 		t.Fatalf("compare positions: %v", err)
 	}
 	if early {
@@ -98,7 +98,7 @@ func TestStreamIntegration(t *testing.T) {
 	if len(tx.Events) != 1 {
 		t.Errorf("transaction has %d events, want 1", len(tx.Events))
 	}
-	if tx.XID == 0 || tx.LSN == "" || tx.CommitTime.IsZero() {
+	if tx.XID == 0 || tx.LSN == 0 || tx.CommitTime.IsZero() {
 		t.Errorf("transaction is missing commit details: xid=%d lsn=%q commit_time=%s",
 			tx.XID, tx.LSN, tx.CommitTime)
 	}
@@ -109,7 +109,7 @@ func TestStreamIntegration(t *testing.T) {
 		var confirmed bool
 		err := db.QueryRow(context.Background(),
 			`SELECT confirmed_flush_lsn >= $1::pg_lsn FROM pg_replication_slots WHERE slot_name = $2`,
-			tx.LSN, slot).Scan(&confirmed)
+			tx.LSN.String(), slot).Scan(&confirmed)
 		return err == nil && confirmed
 	}, "slot %q did not confirm the delivered transaction at %s", slot, tx.LSN)
 

@@ -84,11 +84,20 @@ func insert(lsn, table string) *change.Transaction {
 	return insertOrg(lsn, table, "a")
 }
 
+// parseLSN returns the LSN Postgres writes as text.
+func parseLSN(text string) change.LSN {
+	var l change.LSN
+	if err := l.UnmarshalText([]byte(text)); err != nil {
+		panic(err)
+	}
+	return l
+}
+
 // insertOrg returns a transaction at lsn with one insert into table, of a
 // row in organization org.
 func insertOrg(lsn, table, org string) *change.Transaction {
 	return &change.Transaction{
-		XID: 1, LSN: lsn, CommitTime: time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC),
+		XID: 1, LSN: parseLSN(lsn), CommitTime: time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC),
 		Events: []change.Event{{
 			Op: change.Insert, Schema: "public", Table: table,
 			New: map[string]any{"id": "7", "status": "paid", "name": "x", "org": org},
@@ -100,7 +109,7 @@ func TestWriteEvents(t *testing.T) {
 	t.Parallel()
 
 	batch := &channel.Batch{
-		LSN:        "0/1A2B3C8",
+		LSN:        0x1A2B3C8,
 		CommitTime: time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC),
 		Changes: []channel.Change{
 			{Channel: "orders", Index: 0, Op: change.Insert,
@@ -145,7 +154,7 @@ func TestWriteEventsEncodeError(t *testing.T) {
 			t.Parallel()
 			// The good change comes first: nothing may be written, not
 			// even it, when a later change cannot be encoded.
-			batch := &channel.Batch{LSN: "0/1", Changes: []channel.Change{good, bad}}
+			batch := &channel.Batch{LSN: 1, Changes: []channel.Change{good, bad}}
 			var buf bytes.Buffer
 			err := writeEvents(&buf, batch)
 			if !errors.Is(err, errEncode) {

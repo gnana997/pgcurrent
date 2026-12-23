@@ -310,7 +310,7 @@ func TestRoute(t *testing.T) {
 
 	commit := time.Date(2026, 12, 23, 4, 5, 40, 0, time.UTC)
 	tx := &change.Transaction{
-		XID: 9, LSN: "0/100", CommitTime: commit,
+		XID: 9, LSN: 0x100, CommitTime: commit,
 		Events: []change.Event{
 			{Op: change.Insert, Schema: "public", Table: "invoices", New: map[string]any{"id": "1"}},
 			{Op: change.Insert, Schema: "public", Table: "users", New: map[string]any{"org": "a", "id": "1", "name": "Ann", "secret": "x"}},
@@ -336,8 +336,8 @@ func TestRoute(t *testing.T) {
 	if b == nil {
 		t.Fatal("Route = nil, want the matching changes")
 	}
-	if b.LSN != "0/100" || !b.CommitTime.Equal(commit) {
-		t.Errorf("batch = %s at %v, want the transaction's LSN and commit time", b.LSN, b.CommitTime)
+	if b.XID != 9 || b.LSN != 0x100 || !b.CommitTime.Equal(commit) {
+		t.Errorf("batch = transaction %d at %s, %v; want the transaction's ID, LSN and commit time", b.XID, b.LSN, b.CommitTime)
 	}
 
 	want := []Change{
@@ -372,7 +372,7 @@ func TestRoute(t *testing.T) {
 func TestRouteNoMatch(t *testing.T) {
 	t.Parallel()
 
-	tx := &change.Transaction{LSN: "0/100", Events: []change.Event{
+	tx := &change.Transaction{LSN: 0x100, Events: []change.Event{
 		{Op: change.Insert, Schema: "public", Table: "invoices", New: map[string]any{"id": "1"}},
 		{Op: change.Insert, Schema: "other", Table: "orders", New: map[string]any{"id": "1"}}, // same name, other schema
 	}}
@@ -386,7 +386,7 @@ func TestRouteNoMatch(t *testing.T) {
 func TestRouteIncompleteKey(t *testing.T) {
 	t.Parallel()
 
-	tx := &change.Transaction{LSN: "0/100", Events: []change.Event{
+	tx := &change.Transaction{LSN: 0x100, Events: []change.Event{
 		{Op: change.Delete, Schema: "public", Table: "users", Old: map[string]any{"id": "1"}}, // no org
 	}}
 	b := routeSet(t).Route(tx)
@@ -404,7 +404,7 @@ func TestRouteCopiesRows(t *testing.T) {
 	t.Parallel()
 
 	row := map[string]any{"id": "2", "status": "paid"}
-	tx := &change.Transaction{LSN: "0/100", Events: []change.Event{
+	tx := &change.Transaction{LSN: 0x100, Events: []change.Event{
 		{Op: change.Insert, Schema: "public", Table: "orders", New: row},
 	}}
 	b := routeSet(t).Route(tx)

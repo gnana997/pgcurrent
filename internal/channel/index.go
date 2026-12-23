@@ -96,7 +96,7 @@ func (x *Index) Match(b *Batch, send func(id uint64, b *Batch)) {
 	// Sending last means send can remove subscribers without disturbing
 	// the maps being read above.
 	for id, changes := range per {
-		send(id, &Batch{LSN: b.LSN, CommitTime: b.CommitTime, Changes: changes})
+		send(id, &Batch{XID: b.XID, LSN: b.LSN, CommitTime: b.CommitTime, Changes: changes})
 	}
 }
 

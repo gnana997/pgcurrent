@@ -29,7 +29,7 @@ func (a *assembler) add(msg pglogrepl.Message) (*change.Transaction, error) {
 		}
 		a.tx = &change.Transaction{
 			XID:        m.Xid,
-			LSN:        m.FinalLSN.String(),
+			LSN:        change.LSN(m.FinalLSN),
 			CommitTime: m.CommitTime.UTC(), // pglogrepl returns local time
 		}
 		return nil, nil
