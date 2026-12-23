@@ -10,6 +10,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -40,9 +41,10 @@ import (
 )
 
 const (
-	// subscriberBuffer is how many transactions a client may fall behind
-	// before it is disconnected. Its browser then reconnects.
-	subscriberBuffer = 64
+	// defaultSubscriberBuffer is how many transactions a client may fall
+	// behind before it catches up from those kept for clients that
+	// reconnect, in the same stream.
+	defaultSubscriberBuffer = 64
 	// defaultResumeTransactions and defaultResumeWindow are the defaults
 	// for -resume-transactions and -resume-window.
 	defaultResumeTransactions = 10000
@@ -119,6 +121,9 @@ type options struct {
 	// clients beyond that wait their turn, so many connecting together
 	// cannot overload the database. Zero means defaultSnapshotConns.
 	snapshotConns int
+	// subscriberBuffer is how many transactions a client may fall behind
+	// before it catches up. Zero means defaultSubscriberBuffer.
+	subscriberBuffer int
 	// resumeTransactions and resumeWindow bound the latest transactions
 	// kept for clients that reconnect, which then receive only those they
 	// missed. Zero transactions keeps none: clients start over.
@@ -239,7 +244,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	snapshots := snapshot.NewReader(pool, opts.channels)
 
 	h := hub.New(channel.NewIndex(opts.channels), hub.Config{
-		Buffer:    subscriberBuffer,
+		Buffer:    cmp.Or(opts.subscriberBuffer, defaultSubscriberBuffer),
 		Retain:    opts.resumeTransactions,
 		RetainFor: opts.resumeWindow,
 	})

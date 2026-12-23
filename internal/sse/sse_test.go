@@ -186,6 +186,7 @@ func TestWriteEventsEncodeError(t *testing.T) {
 // fixture is a running hub served over HTTP at /events, the way the
 // command serves it.
 type fixture struct {
+	events   http.Handler // the handler, for tests that call it directly
 	hub      *hub.Hub[*channel.Batch, channel.Request]
 	channels *channel.Set
 	in       chan *channel.Batch
@@ -233,6 +234,7 @@ func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 	}()
 
 	events := handler(slog.New(slog.DiscardHandler), f.hub, f.channels, authenticate, cfg.snapshots, cfg.heartbeat, cfg.limits)
+	f.events = events
 	var handledOnce sync.Once
 	mux := http.NewServeMux()
 	mux.Handle("GET /events", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -293,30 +295,30 @@ func (f *fixture) mark(t *testing.T, lsn change.LSN) {
 
 // stream is an open /events response, read line by line in the background
 // so that every read in a test can have a deadline.
-type stream struct {
+type clientStream struct {
 	resp   *http.Response
 	lines  chan string // closed at the end of the response
 	cancel context.CancelFunc
 }
 
-func (f *fixture) open(t *testing.T) *stream {
+func (f *fixture) open(t *testing.T) *clientStream {
 	t.Helper()
 	return f.openURL(t, f.url)
 }
 
 // openChannels opens the stream for the given channels query parameter.
-func (f *fixture) openChannels(t *testing.T, channels string) *stream {
+func (f *fixture) openChannels(t *testing.T, channels string) *clientStream {
 	t.Helper()
 	return f.openURL(t, f.url+"?channels="+url.QueryEscape(channels))
 }
 
-func (f *fixture) openURL(t *testing.T, target string) *stream {
+func (f *fixture) openURL(t *testing.T, target string) *clientStream {
 	t.Helper()
 	return f.openAs(t, target, "")
 }
 
 // openAs opens target with the given Authorization header, if not empty.
-func (f *fixture) openAs(t *testing.T, target, authorization string) *stream {
+func (f *fixture) openAs(t *testing.T, target, authorization string) *clientStream {
 	t.Helper()
 	header := http.Header{}
 	if authorization != "" {
@@ -326,7 +328,7 @@ func (f *fixture) openAs(t *testing.T, target, authorization string) *stream {
 }
 
 // openWith opens target with the given request headers.
-func (f *fixture) openWith(t *testing.T, target string, header http.Header) *stream {
+func (f *fixture) openWith(t *testing.T, target string, header http.Header) *clientStream {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -359,7 +361,7 @@ func (f *fixture) openWith(t *testing.T, target string, header http.Header) *str
 		t.Fatal("no response headers within 2s")
 	}
 
-	s := &stream{resp: resp, lines: make(chan string), cancel: cancel}
+	s := &clientStream{resp: resp, lines: make(chan string), cancel: cancel}
 	go func() {
 		defer close(s.lines)
 		r := bufio.NewReader(resp.Body)
@@ -380,7 +382,7 @@ func (f *fixture) openWith(t *testing.T, target string, header http.Header) *str
 
 // next returns the next line of the stream, failing the test if none
 // arrives within a second or the stream has ended.
-func (s *stream) next(t *testing.T) string {
+func (s *clientStream) next(t *testing.T) string {
 	t.Helper()
 	select {
 	case line, ok := <-s.lines:
@@ -395,7 +397,7 @@ func (s *stream) next(t *testing.T) string {
 }
 
 // wantEnd checks that the stream ends within a second.
-func (s *stream) wantEnd(t *testing.T) {
+func (s *clientStream) wantEnd(t *testing.T) {
 	t.Helper()
 	deadline := time.After(time.Second)
 	for {
@@ -473,7 +475,7 @@ type received struct {
 }
 
 // nextEvent reads one event.
-func (s *stream) nextEvent(t *testing.T) received {
+func (s *clientStream) nextEvent(t *testing.T) received {
 	t.Helper()
 	var ev received
 	line := s.next(t)

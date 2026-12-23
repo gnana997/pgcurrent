@@ -340,9 +340,14 @@ Named events reach only listeners for their name, never `onmessage`.
 When a stream is quiet, a `: ping` comment is sent every 15 seconds so that
 proxies keep the connection open; `EventSource` ignores comments.
 
-A client that falls 64 transactions behind is disconnected, as is one that
-receives more than 4,096 transactions while its first rows are read. When
-pgcurrent stops, every stream ends.
+A client that falls 64 transactions behind, because it reads more slowly
+than changes arrive, catches up in the same stream: it receives the
+transactions it missed, from those kept for [reconnecting](#reconnecting),
+or, if it fell further behind than that, resets and new first rows. A
+client that falls that far behind while its first rows are read, or that
+receives more than 4,096 transactions meanwhile, cannot keep up: its stream
+ends, and `EventSource` reconnects. So does one that takes more than 10
+seconds to accept a write. When pgcurrent stops, every stream ends.
 
 ### Reconnecting
 

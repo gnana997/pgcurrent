@@ -111,21 +111,29 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			return
 		}
 
-		// A client that reconnects sends the ID of the last event it
-		// received. If the hub still has every transaction since, the
-		// client resumes from there; otherwise it starts over.
-		fingerprint := req.Fingerprint()
-		from, resuming := parseEventID(r.Header.Get("Last-Event-ID"), fingerprint)
-
-		sub, missed := subscribe(h, req, from, &resuming, snapshots != nil)
-		defer h.Unsubscribe(sub)
-
-		log.Debug("client connected", "clients", h.Len(), "channels", len(req), "resumed", resuming)
-		defer log.Debug("client disconnected")
-
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel() // stops the snapshot, if it is still being read
 		// rc reaches features of the underlying connection that the
 		// ResponseWriter interface does not expose, such as flushing.
 		rc := http.NewResponseController(w)
+		s := &stream{
+			log: log, hub: h, channels: channels, snapshots: snapshots,
+			req: req, names: slices.Sorted(maps.Keys(req)), fingerprint: req.Fingerprint(),
+			limit: limit, heartbeat: heartbeat, w: w, rc: rc, ctx: ctx,
+		}
+
+		// A client that reconnects sends the ID of the last event it
+		// received. If the hub still has every transaction since, the
+		// client resumes from there; otherwise it starts over. It is
+		// subscribed before its headers are sent, so it receives every
+		// transaction from the moment it sees the stream open.
+		lastID := r.Header.Get("Last-Event-ID")
+		from, resuming := parseEventID(lastID, s.fingerprint)
+		missed, resumed := s.join(from, resuming)
+		defer func() { h.Unsubscribe(s.sub) }() // s.sub changes when the client falls behind
+
+		log.Debug("client connected", "clients", h.Len(), "channels", len(req), "resumed", resumed)
+		defer log.Debug("client disconnected")
 
 		header := w.Header()
 		header.Set("Content-Type", "text/event-stream")
@@ -144,8 +152,8 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			return
 		}
 
-		ticker := time.NewTicker(heartbeat)
-		defer ticker.Stop()
+		s.ticker = time.NewTicker(heartbeat)
+		defer s.ticker.Stop()
 
 		// The stream ends when the claims expire: the client must reconnect,
 		// with a fresh token, to keep receiving changes. A nil channel
@@ -157,240 +165,18 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			expired = timer.C
 		}
 
-		// send writes with write and flushes, and reports whether the stream
-		// can go on.
-		send := func(write func(io.Writer) error) bool {
-			setWriteDeadline(rc, limit.writeTimeout)
-			err := write(w)
-			if err == nil {
-				err = rc.Flush()
-			}
-			clearWriteDeadline(rc)
-			if errors.Is(err, errEncode) {
-				log.Error("cannot send event", "err", err) // a bug, not the client
-				return false
-			}
-			if err != nil {
-				log.Debug("write failed", "err", err) // usually the client went away
-				return false
-			}
-			// Any write keeps the connection busy; a ping is only needed
-			// after heartbeat without one.
-			ticker.Reset(heartbeat)
-			return true
-		}
-
-		names := slices.Sorted(maps.Keys(req))
-		ctx, cancel := context.WithCancel(r.Context())
-		defer cancel() // stops the snapshot, if it is still being read
-
-		var (
-			rows    <-chan snapshot.Rows  // the snapshot's rows, while it is read
-			read    <-chan snapshotResult // its cut, once it has been read
-			pending []*channel.Batch      // the transactions received meanwhile
-			cut     *snapshot.Cut         // while transactions may be in it
-
-			// ids reports whether events carry IDs: whether the client's
-			// rows are those of a position in the stream, with every change
-			// at or before it and none after. That is not so from the start
-			// of a snapshot until the client is past its cut. last is the
-			// latest position whose changes the client has all received.
-			ids  = true
-			last = from.after()
-		)
-		// write writes batch's changes after index (-1 for all), with IDs
-		// if the client can resume from them.
-		write := func(w io.Writer, batch *channel.Batch, index int) error {
-			if !ids {
-				return writeEvents(w, batch, index, "")
-			}
-			last = max(last, batch.Position())
-			return writeEvents(w, batch, index, fingerprint)
-		}
-		// deliver reports whether batch is a change the snapshot's rows do
-		// not contain. Transactions arrive in commit order, so once one is
-		// past the cut, every later one is.
-		deliver := func(batch *channel.Batch) bool {
-			if cut == nil {
-				return true
-			}
-			if batch.LSN >= cut.LSN {
-				cut, ids = nil, true
-				return true
-			}
-			return !cut.Contains(batch.XID, batch.LSN)
-		}
-		// handle passes on a transaction from the hub.
-		handle := func(batch *channel.Batch) bool {
-			switch {
-			case read != nil: // the snapshot is still being read
-				if len(pending) == limit.backlog {
-					log.Warn("client fell behind while its snapshot was read", "transactions", len(pending))
-					return false
-				}
-				pending = append(pending, batch)
-				return true
-			case deliver(batch):
-				// All of a transaction's events, then one flush.
-				return send(func(w io.Writer) error { return write(w, batch, -1) })
-			default:
-				return true // already in the snapshot's rows
-			}
-		}
-		// progress gives the client the ID of the hub's position, once its
-		// rows are those of it, so that it can resume from there even if it
-		// receives no change for a while.
-		progress := func() bool {
-			if read != nil {
-				return true
-			}
-			// Not while transactions wait: the client would not have them.
-			pos, ok := h.Position(sub)
-			if !ok {
-				return true
-			}
-			if cut != nil && pos+1 >= uint64(cut.LSN) {
-				cut, ids = nil, true // every transaction before the cut is done
-			}
-			if !ids || pos <= last {
-				return true
-			}
-			last = pos
-			return send(func(w io.Writer) error { return writeID(w, change.LSN(pos), fingerprint) })
-		}
-
-		switch {
-		case resuming:
-			for _, b := range missed {
-				// Of the transaction the client was in, what it did not get:
-				// the client receives it as m again, so the numbers match.
-				index := -1
-				if from.partial && b.LSN == from.lsn {
-					index = from.index
-				}
-				m := channels.Match(b, req)
-				if m == nil {
-					last = max(last, b.Position())
-					continue
-				}
-				if !send(func(w io.Writer) error { return write(w, m, index) }) {
-					return
-				}
-			}
-			missed = nil
-		case snapshots != nil:
-			// A client that reconnects may hold rows from an earlier stream,
-			// even part of a snapshot; the resets clear its ID, so that it
-			// cannot resume from one until it is past this snapshot's cut.
-			ids = false
-			if !send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names, true) }) {
-				return
-			}
-			rows, read = startSnapshot(ctx, snapshots, req)
-		default:
-			if r.Header.Get("Last-Event-ID") != "" &&
-				!send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names, true) }) {
-				return
-			}
+		var ok bool
+		if resumed {
+			ok = s.replay(missed, from)
+		} else {
+			ok = s.startOver(missed, lastID != "")
 		}
 		// A client that resumed, or starts with the next change, can
 		// resume from the hub's position at once.
-		if !progress() {
-			return
-		}
-
-		for {
-			var ok bool
-			select {
-			case rs := <-rows:
-				ok = send(func(w io.Writer) error { return writeSnapshot(w, rs) })
-
-			case res := <-read:
-				rows, read = nil, nil
-				if res.err != nil {
-					if ctx.Err() == nil {
-						log.Warn("cannot read snapshot", "err", res.err)
-					}
-					return
-				}
-				cut = &res.cut
-				// First the transactions the hub had kept, then those
-				// received while the snapshot was read.
-				kept, held := missed, pending
-				missed, pending = nil, nil
-				log.Debug("snapshot read", "snapshot", cut.Snapshot.String(), "lsn", cut.LSN.String(),
-					"kept", len(kept), "held", len(held))
-				ok = send(func(w io.Writer) error {
-					if err := writeChannelEvents(w, "snapshot-end", names, false); err != nil {
-						return err
-					}
-					for _, b := range kept {
-						if deliver(b) {
-							if m := channels.Match(b, req); m != nil {
-								if err := write(w, m, -1); err != nil {
-									return err
-								}
-							}
-						}
-					}
-					for _, batch := range held {
-						if deliver(batch) {
-							if err := write(w, batch, -1); err != nil {
-								return err
-							}
-						}
-					}
-					return nil
-				}) && progress()
-
-			case batch, open := <-sub.C():
-				if !open {
-					return // dropped for falling behind, or the hub stopped
-				}
-				ok = handle(batch)
-
-			case <-ticker.C:
-				ok = progress() && send(func(w io.Writer) error {
-					_, err := io.WriteString(w, ": ping\n\n")
-					return err
-				})
-			case <-ctx.Done():
-				return // the client disconnected
-			case <-expired:
-				log.Debug("client's token expired")
-				return
-			}
-			if !ok {
-				return
-			}
+		if ok && s.progress() {
+			s.run(expired)
 		}
 	})
-}
-
-// subscribe subscribes to h for req. A client resuming from a position
-// receives the transactions it missed since then, if h kept them all;
-// otherwise *resuming is set to false, and it starts over. One that
-// starts over with a snapshot receives every transaction h kept, since some
-// may not be in the snapshot: Postgres can stream a transaction before
-// snapshots see it.
-func subscribe(h *hub.Hub[*channel.Batch, channel.Request], req channel.Request, from position,
-	resuming *bool, snapshot bool) (*hub.Subscription[*channel.Batch], []*channel.Batch) {
-	if *resuming {
-		sub, missed, covered := h.SubscribeAfter(req, from.after())
-		if covered {
-			return sub, missed
-		}
-		h.Unsubscribe(sub)
-		*resuming = false
-	}
-	if snapshot {
-		// Subscribe before the snapshot is read: every transaction the
-		// snapshot misses is then among those kept, or delivered, or held
-		// until it has been read.
-		sub, missed, _ := h.SubscribeAfter(req, 0)
-		return sub, missed
-	}
-	return h.Subscribe(req), nil
 }
 
 // snapshotResult is the outcome of reading a snapshot.

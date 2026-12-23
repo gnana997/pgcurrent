@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,8 @@ func TestHandoffProperty(t *testing.T) {
 	env := startHandoff(t, dsn)
 	rapid.Check(t, env.check)
 	t.Logf("reconnections with an ID: %d resumed, %d started over", env.resumed.Load(), env.restarted.Load())
+	t.Logf("clients that fell behind: %d caught up, %d started over, %d had their stream ended",
+		env.log.caughtUp.Load(), env.log.startedOver.Load(), env.ended.Load())
 }
 
 var owners = []string{"alice", "bob", "carol"}
@@ -62,20 +65,31 @@ type handoff struct {
 	holders         [2]*pgx.Conn // hold transactions open
 	runs            atomic.Int64
 	ids             atomic.Int64
+	ln              *gatedListener // the server's, to pause its writes to a client
 	// Of the connections made with a Last-Event-ID, those that resumed
 	// and those that started over with a snapshot.
 	resumed, restarted atomic.Int64
-	log                logBuffer // the server's log, for failure messages
-	steps              []string  // what the current run did, for failure messages
+	// Streams the server ended, and that the client reopened.
+	ended atomic.Int64
+	log   logBuffer // the server's log, for failure messages
+	steps []string  // what the current run did, for failure messages
 }
 
 // logBuffer collects log lines.
 type logBuffer struct {
 	mu    sync.Mutex
 	lines []string
+	// Clients that fell behind, and caught up or started over.
+	caughtUp, startedOver atomic.Int64
 }
 
 func (b *logBuffer) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("fell behind: catching up")) {
+		b.caughtUp.Add(1)
+	}
+	if bytes.Contains(p, []byte("starting over")) {
+		b.startedOver.Add(1)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.lines = append(b.lines, strings.TrimSuffix(string(p), "\n"))
@@ -152,6 +166,8 @@ channels:
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.ln = &gatedListener{Listener: ln, conns: map[string]*gatedConn{}}
+	ln = h.ln
 	h.url = "http://" + ln.Addr().String() + "/events"
 	served := make(chan error, 1)
 	go func() {
@@ -163,6 +179,7 @@ channels:
 			// Few, so that clients that reconnect both resume and, once
 			// what they missed is no longer kept, start over.
 			resumeTransactions: 2,
+			subscriberBuffer:   1,
 			channels:           channels,
 			authenticate:       claimsFromHeaders,
 		})
@@ -261,7 +278,7 @@ func (h *handoff) check(rt *rapid.T) {
 
 	steps := rapid.IntRange(1, 30).Draw(rt, "steps")
 	for range steps {
-		switch rapid.IntRange(0, 10).Draw(rt, "action") {
+		switch rapid.IntRange(0, 11).Draw(rt, "action") {
 		case 0, 1: // a client connects
 			if len(clients) < 4 {
 				chans := rapid.SliceOfNDistinct(rapid.SampledFrom([]string{"mine", "all"}), 1, 2, rapid.ID[string]).Draw(rt, "channels")
@@ -363,6 +380,11 @@ func (h *handoff) check(rt *rapid.T) {
 			}
 		case 9: // the table is truncated; it waits for no held transaction
 			if holds[0] == nil && holds[1] == nil && rapid.IntRange(0, 3).Draw(rt, "truncate") == 0 {
+				// Nor for a client that does not read its snapshot, which
+				// holds the snapshot's lock until its write times out.
+				for _, c := range clients {
+					c.pause(false)
+				}
 				if _, err := h.writer.Exec(ctx, "TRUNCATE "+h.table); err != nil {
 					rt.Fatal(err)
 				}
@@ -371,6 +393,12 @@ func (h *handoff) check(rt *rapid.T) {
 			}
 		case 10: // time passes
 			time.Sleep(time.Duration(rapid.IntRange(0, 20).Draw(rt, "ms")) * time.Millisecond)
+		case 11: // a client stops reading, and may fall behind, or reads again
+			if len(clients) > 0 {
+				i := rapid.IntRange(0, len(clients)-1).Draw(rt, "client")
+				clients[i].pause(clients[i].paused == nil)
+				h.step("client %d paused: %t", i, clients[i].paused != nil)
+			}
 		}
 	}
 	for w, hd := range holds {
@@ -384,6 +412,9 @@ func (h *handoff) check(rt *rapid.T) {
 		}
 	}
 
+	for _, c := range clients {
+		c.pause(false)
+	}
 	for i, c := range clients {
 		want := h.expected(rt, c)
 		if err := c.converge(want, 10*time.Second); err != nil {
@@ -448,6 +479,11 @@ type client struct {
 	run      int
 	channels []string
 
+	// paused is the server's connection to the client while the client
+	// does not read. Only the history's goroutine pauses and resumes it.
+	paused *gatedConn
+	local  string // the address of the client's connection
+
 	mu         sync.Mutex
 	rows       map[string]map[string]map[string]any // by channel, then key
 	lastID     string                               // as EventSource keeps it
@@ -474,44 +510,88 @@ func (h *handoff) connect(t tb, run int, sub string, channels []string) *client 
 func (c *client) open(t tb) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.h.url+"?channels="+url.QueryEscape(strings.Join(c.channels, ",")), nil)
+	resp, resuming, err := c.dial(ctx)
 	if err != nil {
 		cancel()
-		t.Fatalf("request: %v", err)
+		t.Fatalf("%v", err)
+	}
+	c.cancel = cancel
+	c.done = make(chan struct{})
+	go func() {
+		defer close(c.done)
+		for {
+			c.read(bufio.NewReader(resp.Body), resuming)
+			_ = resp.Body.Close()
+			if ctx.Err() != nil {
+				return
+			}
+			// The server ended the stream: reconnect, as EventSource does.
+			c.h.ended.Add(1)
+			for {
+				time.Sleep(10 * time.Millisecond)
+				if resp, resuming, err = c.dial(ctx); err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					return
+				}
+			}
+		}
+	}()
+}
+
+// dial opens a stream, and reports whether it sent an ID to resume from.
+func (c *client) dial(ctx context.Context) (*http.Response, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.h.url+"?channels="+url.QueryEscape(strings.Join(c.channels, ",")), nil)
+	if err != nil {
+		return nil, false, err
 	}
 	req.Header.Set("X-Test-Sub", c.sub)
 	req.Header.Set("X-Test-Run", strconv.Itoa(c.run))
-	c.mu.Lock()
-	if c.lastID != "" {
-		req.Header.Set("Last-Event-ID", c.lastID)
+	lastID := c.lastEventID()
+	if lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
 	}
-	c.mu.Unlock()
 	var local string
 	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { local = info.Conn.LocalAddr().String() },
 	}))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		cancel()
-		t.Fatalf("GET: %v", err)
+		return nil, false, fmt.Errorf("GET: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		cancel()
-		t.Fatalf("GET: %s", resp.Status)
+		_ = resp.Body.Close()
+		return nil, false, fmt.Errorf("GET: %s", resp.Status)
 	}
-	c.cancel = cancel
-	c.done = make(chan struct{})
 	c.mu.Lock()
-	c.history = append(c.history, "connected from "+local+", Last-Event-ID "+req.Header.Get("Last-Event-ID"))
+	c.local = local
+	c.history = append(c.history, "connected from "+local+", Last-Event-ID "+lastID)
 	c.mu.Unlock()
-	go func() {
-		defer close(c.done)
-		defer func() { _ = resp.Body.Close() }()
-		c.read(bufio.NewReader(resp.Body), req.Header.Get("Last-Event-ID") != "")
-	}()
+	return resp, lastID != "", nil
+}
+
+// pause stops the client reading, as a busy browser does, or has it read
+// again. A client that does not read blocks the server's writes to it once
+// the socket buffers are full; the server's writes block at once instead.
+func (c *client) pause(stop bool) {
+	if !stop && c.paused != nil {
+		c.paused.gate(false)
+		c.paused = nil
+	}
+	if stop && c.paused == nil {
+		c.mu.Lock()
+		local := c.local
+		c.mu.Unlock()
+		if conn := c.h.ln.conn(local); conn != nil {
+			conn.gate(true)
+			c.paused = conn
+		}
+	}
 }
 
 func (c *client) close() {
+	c.pause(false) // or its reading goroutine never ends
 	c.cancel()
 	<-c.done
 }
@@ -747,4 +827,96 @@ func short(rows map[string]map[string]map[string]any) string {
 		b.WriteString("; ")
 	}
 	return b.String()
+}
+
+// gatedListener is a listener whose connections' writes can be blocked,
+// as those to a client that does not read are.
+type gatedListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns map[string]*gatedConn // by remote address
+}
+
+func (l *gatedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	g := &gatedConn{Conn: conn, l: l}
+	l.mu.Lock()
+	l.conns[conn.RemoteAddr().String()] = g
+	l.mu.Unlock()
+	return g, nil
+}
+
+// conn returns the connection from addr, or nil if it is closed.
+func (l *gatedListener) conn(addr string) *gatedConn {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.conns[addr]
+}
+
+// gatedConn is a connection whose writes block while its gate is shut, or
+// until their deadline, as a socket's writes do while its buffers are full.
+type gatedConn struct {
+	net.Conn
+	l        *gatedListener
+	mu       sync.Mutex
+	opened   chan struct{} // nil while the gate is open
+	deadline time.Time
+}
+
+func (c *gatedConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	opened, deadline := c.opened, c.deadline
+	c.mu.Unlock()
+	if opened != nil {
+		var expired <-chan time.Time
+		if !deadline.IsZero() {
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			expired = timer.C
+		}
+		select {
+		case <-opened:
+		case <-expired:
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *gatedConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *gatedConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+// Close opens the gate, so that no write waits on a closed connection.
+func (c *gatedConn) Close() error {
+	c.gate(false)
+	c.l.mu.Lock()
+	delete(c.l.conns, c.Conn.RemoteAddr().String())
+	c.l.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *gatedConn) gate(shut bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case shut && c.opened == nil:
+		c.opened = make(chan struct{})
+	case !shut && c.opened != nil:
+		close(c.opened)
+		c.opened = nil
+	}
 }

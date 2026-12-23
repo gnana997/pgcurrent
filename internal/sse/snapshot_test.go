@@ -279,7 +279,7 @@ func TestHandlerResets(t *testing.T) {
 
 // resets reads the reset events that start a stream with a snapshot, one
 // for each of channels, in order.
-func (s *stream) resets(t *testing.T, channels ...string) {
+func (s *clientStream) resets(t *testing.T, channels ...string) {
 	t.Helper()
 	for _, name := range channels {
 		// The empty ID clears the client's: it must not resume from an

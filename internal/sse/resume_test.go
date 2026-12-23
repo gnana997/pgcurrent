@@ -29,7 +29,7 @@ func (ev received) summary() string {
 }
 
 // events reads n events and returns their summaries.
-func (s *stream) events(t *testing.T, n int) []string {
+func (s *clientStream) events(t *testing.T, n int) []string {
 	t.Helper()
 	var got []string
 	for range n {
@@ -48,7 +48,7 @@ func insertID(lsn change.LSN, table, id string) *change.Transaction {
 
 // openFrom opens the stream for channels as a client that reconnects with
 // lastID.
-func (f *fixture) openFrom(t *testing.T, channels, lastID string) *stream {
+func (f *fixture) openFrom(t *testing.T, channels, lastID string) *clientStream {
 	t.Helper()
 	return f.openWith(t, f.url+"?channels="+channels, http.Header{"Last-Event-ID": {lastID}})
 }

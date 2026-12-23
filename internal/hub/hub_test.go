@@ -147,6 +147,9 @@ func TestSlowSubscriberIsDroppedWithoutAffectingOthers(t *testing.T) {
 	wantTx(t, "fast", fast.C(), tx2)
 	wantTx(t, "slow", slow.C(), tx1) // what was buffered is still delivered
 	wantClosed(t, "slow", slow.C())
+	if !slow.Dropped() {
+		t.Error("slow subscriber not reported dropped")
+	}
 
 	// The drop is final: later transactions still reach the others only.
 	tx3 := txn(3)
@@ -168,6 +171,9 @@ func TestUnsubscribe(t *testing.T) {
 
 		h.Unsubscribe(gone)
 		wantClosed(t, "unsubscribed", gone.C())
+		if gone.Dropped() {
+			t.Error("unsubscribed subscriber reported dropped")
+		}
 
 		tx := txn(1)
 		send(t, in, tx)
@@ -207,6 +213,9 @@ func TestUnsubscribe(t *testing.T) {
 		s := h.Subscribe(struct{}{})
 		in, done := start(h)
 		stop(t, in, done)
+		if s.Dropped() {
+			t.Error("subscriber of a stopped hub reported dropped")
+		}
 
 		h.Unsubscribe(s)
 	})

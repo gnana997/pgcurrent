@@ -70,14 +70,21 @@ type Config struct {
 
 // Subscription receives values from a Hub.
 type Subscription[T any] struct {
-	id uint64
-	c  chan T
+	id      uint64
+	c       chan T
+	dropped bool // set before c is closed, so read once it is
 }
 
 // C returns the channel values arrive on. It is closed when the subscriber
 // is dropped for being too slow, unsubscribes, or the hub stops.
 func (s *Subscription[T]) C() <-chan T {
 	return s.c
+}
+
+// Dropped reports whether s was dropped for being too slow: a value for it
+// did not fit on its channel. It may be called once C is closed.
+func (s *Subscription[T]) Dropped() bool {
+	return s.dropped
 }
 
 // New returns a hub that delivers values as index decides, configured by
@@ -214,6 +221,7 @@ func (h *Hub[T, W]) send(id uint64, v T) {
 	select {
 	case s.c <- v:
 	default:
+		s.dropped = true
 		h.remove(id)
 	}
 }
