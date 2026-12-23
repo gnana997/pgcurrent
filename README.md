@@ -9,7 +9,7 @@ Server-Sent Events, built on PostgreSQL logical replication.
 ## Requirements
 
 - Go 1.26+
-- PostgreSQL 15+ with `wal_level = logical`
+- PostgreSQL 15+ with `wal_level = logical` (tested with 15, 16, 17 and 18)
 - Docker with Compose (for the development database)
 
 ## Development
@@ -33,9 +33,143 @@ Other targets:
 | `make test-integration` | also run integration tests against the development database (`PGCURRENT_TEST_DB`) |
 | `make lint`     | run `go vet` and `golangci-lint`              |
 
+The development database runs PostgreSQL 17. To use another version, recreate
+it with `POSTGRES_VERSION`, e.g. `POSTGRES_VERSION=16 make db-reset`; for 18
+and later also set `POSTGRES_DATA_MOUNT=/var/lib/postgresql`. CI runs the
+linters and the full test suite against PostgreSQL 15 to 18.
+
+## Output
+
+Each committed transaction is written to stdout as one line of JSON
+([NDJSON](https://github.com/ndjson/ndjson-spec)), in commit order. Formatted
+for reading:
+
+```json
+{
+  "xid": 898,
+  "lsn": "0/19F64B0",
+  "commit_time": "2026-12-23T12:15:25.808694Z",
+  "events": [
+    {
+      "op": "insert",
+      "schema": "public",
+      "table": "orders",
+      "new": {
+        "amount": "1.00",
+        "id": "72",
+        "item": "Pen",
+        "meta": null,
+        "status": "pending",
+        "updated_at": "2026-12-23T12:15:25.80672Z",
+        "user_id": "alice"
+      }
+    },
+    {
+      "op": "delete",
+      "schema": "public",
+      "table": "orders",
+      "old": { "id": "72" }
+    }
+  ]
+}
+```
+
+| Field         | Description |
+|---------------|-------------|
+| `xid`         | transaction ID |
+| `lsn`         | WAL position of the commit |
+| `commit_time` | commit time, RFC 3339 in UTC |
+| `events`      | the transaction's changes, in the order they were made |
+
+Each event has:
+
+| Field       | Description |
+|-------------|-------------|
+| `op`        | `insert`, `update`, `delete` or `truncate` |
+| `schema`, `table` | the table changed |
+| `new`       | the row after an insert or update |
+| `old`       | the previous row's [replica identity] columns (the primary key by default, every column with `REPLICA IDENTITY FULL`). Always present for a delete; for an update only when those columns changed or with `REPLICA IDENTITY FULL` |
+| `unchanged` | columns of an update whose large ([TOAST]ed) values were not modified, and so were not sent; they are absent from `new` |
+
+A truncate produces one event per table, with only `op`, `schema` and `table`.
+Rolled-back transactions never appear, and transactions with no changes to
+published tables are skipped.
+
+[replica identity]: https://www.postgresql.org/docs/current/sql-altertable.html#SQL-ALTERTABLE-REPLICA-IDENTITY
+[TOAST]: https://www.postgresql.org/docs/current/storage-toast.html
+
+## Data types
+
+Column values are converted to JSON so that no information is lost, even in
+JavaScript, where numbers are exact only up to 2^53:
+
+| PostgreSQL type | JSON | Example |
+|-----------------|------|---------|
+| `boolean` | boolean | `true` |
+| `smallint`, `integer`, `oid` | number | `42` |
+| `bigint` | string | `"9007199254740993"` |
+| `numeric` | string, exact | `"1.10"`, `"NaN"` |
+| `real`, `double precision` | number; `NaN` and infinities as strings | `0.1`, `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| `text`, `varchar`, `char(n)`, `name` | string | `"Pen"` |
+| `uuid` | string | `"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"` |
+| `bytea` | string, base64 | `"AQI="` |
+| `json`, `jsonb` | JSON, exactly as stored | `{"ref":9007199254740993}` |
+| `timestamptz` | string, RFC 3339 in UTC | `"2026-12-23T04:30:00Z"` |
+| `timestamp` | string, ISO 8601 without offset | `"2026-12-23T10:00:00.5"` |
+| `date` | string | `"2026-12-23"` |
+| `time`, `timetz` | string | `"10:00:00.5"`, `"10:00:00+05:30"` |
+| `interval` | string, ISO 8601 duration | `"P1Y2M3DT4H5M6.5S"` |
+| `inet`, `cidr` | string | `"10.0.0.0/8"` |
+| arrays | array, nested for multi-dimensional arrays | `[[1,2],[3,4]]` |
+| enums, domains and other types | string, PostgreSQL's text form | `"shipped"` |
+
+- **`bigint` and `numeric` are strings** because a JSON number would lose
+  precision in JavaScript (`9007199254740993` parses as `9007199254740992`).
+  Use `BigInt` or a decimal library to do arithmetic on them.
+- **`json` and `jsonb` are passed through unparsed**, so large numbers inside
+  documents stay exact too. `jsonb` keys are in PostgreSQL's storage order.
+- **Infinite values** of timestamps, dates and intervals are `"infinity"` and
+  `"-infinity"`. Dates and timestamps outside the years 1 to 9999, including
+  BC dates, keep PostgreSQL's text form, e.g. `"0044-03-15 BC"`.
+- **Array elements** are converted like single values. Custom lower bounds
+  (`'[0:1]={7,8}'`) are dropped, since JSON arrays start at 0.
+- `NULL` is `null`, in arrays too.
+
+### Known limitations
+
+These types are not converted to a stable form yet; their output will change:
+
+- range and multirange types, geometric types other than `point`, `bit`,
+  `varbit` and `tsvector` are written as internal objects, and `tstzrange`
+  bounds are in pgcurrent's local time zone
+- `macaddr` and `xml` are written as base64
+- the single-byte internal `"char"` type (not `char(n)`) is written as a number
+- `inet` host addresses gain a prefix length, e.g. `"10.0.0.1/32"`
+- arrays of enums, domains and other types pgcurrent does not know are written
+  as one string in PostgreSQL's array syntax, e.g. `"{a,b}"`
+
 ## How it works
 
 pgcurrent connects to PostgreSQL as a logical replication client using the
 built-in `pgoutput` plugin and a publication (`pgcurrent` by default). It
 receives committed changes in commit order and reports its progress back to
 the server so that WAL can be recycled.
+
+The replication slot is temporary: the server drops it when pgcurrent
+disconnects, and each run starts from the current end of WAL. Changes made
+while pgcurrent is not running are not delivered.
+
+A transaction's position is confirmed to the server only once pgcurrent has
+passed the transaction on. Writes to tables outside the publication produce
+no output, but their WAL is still confirmed, so it does not accumulate on the
+server.
+
+PostgreSQL formats column values according to the session's settings.
+pgcurrent sets `DateStyle`, `IntervalStyle`, `TimeZone` and
+`extra_float_digits` on its own replication connection, so the output does
+not depend on server, database or role defaults. Other sessions are not
+affected.
+
+## License
+
+pgcurrent is licensed under the [Apache License, Version 2.0](LICENSE).

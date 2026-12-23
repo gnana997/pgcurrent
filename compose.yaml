@@ -1,9 +1,12 @@
 # Development database for pgcurrent.
 #   make db-up     start Postgres (seed.sql runs on first start only)
 #   make db-reset  wipe the data volume and re-seed
+# POSTGRES_VERSION selects the major version (default 17). For 18 and later,
+# also set POSTGRES_DATA_MOUNT=/var/lib/postgresql: those images refuse the
+# older data mount path.
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:${POSTGRES_VERSION:-17}-alpine
     container_name: pgcurrent-postgres
     environment:
       POSTGRES_USER: postgres
@@ -24,10 +27,12 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:${POSTGRES_DATA_MOUNT:-/var/lib/postgresql/data}
       - ./db/seed.sql:/docker-entrypoint-initdb.d/01-seed.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      # Over TCP: on first start, seed.sql runs on a temporary server that
+      # only listens on the Unix socket, so this fails until seeding is done.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d app"]
       interval: 2s
       timeout: 3s
       retries: 30
