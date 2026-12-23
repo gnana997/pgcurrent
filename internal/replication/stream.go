@@ -13,6 +13,7 @@ package replication
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -231,63 +232,22 @@ func logMessage(logger *slog.Logger, dec *decoder, walData []byte) error {
 		}
 		logger.Info("RELATION", "id", m.RelationID, "table", tableName(m),
 			"columns", cols, "replicaIdentity", string(m.ReplicaIdentity))
-
-	case *pglogrepl.InsertMessage:
-		rel, err := dec.relations.relation(m.RelationID)
-		if err != nil {
-			return fmt.Errorf("insert: %w", err)
-		}
-		row, err := dec.columnValues(rel, m.Tuple)
-		if err != nil {
-			return fmt.Errorf("insert: %w", err)
-		}
-		logger.Info("INSERT", "table", tableName(rel), "row", row)
-
-	case *pglogrepl.UpdateMessage:
-		rel, err := dec.relations.relation(m.RelationID)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		row, err := dec.columnValues(rel, m.NewTuple)
-		if err != nil {
-			return fmt.Errorf("update: %w", err)
-		}
-		// The old row is sent only when the replica identity columns changed
-		// (key columns only) or the table uses REPLICA IDENTITY FULL.
-		old, err := dec.oldValues(rel, m.OldTupleType, m.OldTuple)
-		if err != nil {
-			return fmt.Errorf("update (old row): %w", err)
-		}
-		logger.Info("UPDATE", "table", tableName(rel), "row", row, "old", old)
-
-	case *pglogrepl.DeleteMessage:
-		rel, err := dec.relations.relation(m.RelationID)
-		if err != nil {
-			return fmt.Errorf("delete: %w", err)
-		}
-		// Contains the replica identity columns, or the whole row with
-		// REPLICA IDENTITY FULL.
-		old, err := dec.oldValues(rel, m.OldTupleType, m.OldTuple)
-		if err != nil {
-			return fmt.Errorf("delete: %w", err)
-		}
-		logger.Info("DELETE", "table", tableName(rel), "old", old)
-
-	case *pglogrepl.TruncateMessage:
-		for _, id := range m.RelationIDs {
-			rel, err := dec.relations.relation(id)
-			if err != nil {
-				return fmt.Errorf("truncate: %w", err)
-			}
-			logger.Info("TRUNCATE", "table", tableName(rel))
-		}
-
 	case *pglogrepl.CommitMessage:
 		logger.Info("COMMIT", "commitLSN", m.CommitLSN, "endLSN", m.TransactionEndLSN)
-
-	default:
-		logger.Info("unhandled message", "type", fmt.Sprintf("%T", m))
 	}
+
+	events, err := dec.events(m)
+	if err != nil {
+		return fmt.Errorf("decode events: %w", err)
+	}
+	for _, e := range events {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return fmt.Errorf("encode event: %w", err)
+		}
+		logger.Info("change event", "data", string(b))
+	}
+
 	return nil
 }
 
