@@ -1,7 +1,9 @@
-// Shows the changes streamed from ./events as they arrive, grouped by
-// transaction, newest first. Each change is an event named after its
-// operation, with an ID of the transaction's LSN and the change's index in
-// it: events with the same LSN belong to the same transaction.
+// Shows the rows a stream starts with, then the changes streamed from
+// ./events as they arrive, grouped by transaction, newest first. The rows
+// arrive in snapshot events, ended by a snapshot-end event for each channel.
+// Each change is an event named after its operation, with an ID of the
+// transaction's LSN and the change's index in it: events with the same LSN
+// belong to the same transaction.
 //
 // Row values are data from the database: they are only ever inserted as
 // text, never as HTML.
@@ -10,6 +12,7 @@
 const MAX_SHOWN = 200; // older transactions are removed from the page
 const MAX_HELD = 500; // transactions kept while paused
 const MAX_VALUE = 160; // longer values are cut, with the full value on hover
+const MAX_SNAPSHOT_ROWS = 100; // rows shown of the rows a stream starts with
 
 const statusEl = document.getElementById("status");
 const countEl = document.getElementById("count");
@@ -90,7 +93,12 @@ function renderChange(change) {
     li.append(el("p", "note", "Not sent because unchanged: " + change.unchanged.join(", ")));
   }
   if (change.op === "reset") {
-    li.append(el("p", "note", "The table was truncated: every row is gone."));
+    // A truncate has a commit time; a reset that starts a reconnected
+    // stream does not.
+    const note = change.commit_time === undefined
+      ? "Reconnected: the rows that follow replace the channel's rows."
+      : "The table was truncated: every row is gone.";
+    li.append(el("p", "note", note));
   }
   return li;
 }
@@ -102,8 +110,11 @@ function formatTime(iso) {
   return time + "." + String(date.getMilliseconds()).padStart(3, "0");
 }
 
-function changeCount(n) {
-  return n === 1 ? "1 change" : n + " changes";
+// headText describes a transaction's changes, or the rows of a snapshot.
+function headText(tx) {
+  if (!tx.snapshot) return tx.changes.length === 1 ? "1 change" : tx.changes.length + " changes";
+  const rows = tx.rows === 1 ? "1 row" : tx.rows + " rows";
+  return tx.rows > MAX_SNAPSHOT_ROWS ? rows + ", the first " + MAX_SNAPSHOT_ROWS + " shown" : rows;
 }
 
 // renderTransaction returns tx's article, and keeps it on tx so that changes
@@ -119,7 +130,7 @@ function renderTransaction(tx) {
 
   const flow = el("div", "flow");
   const head = el("p", "tx-head");
-  head.append(el("span", "", changeCount(tx.changes.length)));
+  head.append(el("span", "", headText(tx)));
   const events = el("ol", "events");
   for (const change of tx.changes) events.append(renderChange(change));
   flow.append(head, events);
@@ -132,7 +143,7 @@ function renderTransaction(tx) {
 // addChange adds a change to its transaction's article, already on the page.
 function addChange(tx, change) {
   tx.article.querySelector(".events").append(renderChange(change));
-  tx.article.querySelector(".tx-head span").textContent = changeCount(tx.changes.length);
+  tx.article.querySelector(".tx-head span").textContent = headText(tx);
   applyFilter(tx.article);
   updateNoMatch();
 }
@@ -227,7 +238,7 @@ if (user !== null) {
 // The page's own query, such as ?channels=my_orders, chooses the channels.
 const source = new EventSource("events" + location.search);
 
-source.onopen = () => setStatus("live", "Live");
+source.onopen = () => setStatus("connecting", "Loading rows");
 
 source.onerror = () => {
   if (source.readyState === EventSource.CLOSED) {
@@ -241,36 +252,79 @@ source.onerror = () => {
 // is null until it is shown.
 let current = null;
 
-function receive(message) {
-  let change;
+// The rows the stream starts with, while they arrive, shown like a
+// transaction: { snapshot: true, lsn, commitTime, changes, rows, article }.
+let snapshot = null;
+
+function parse(message) {
   try {
-    change = JSON.parse(message.data, reviver);
+    return JSON.parse(message.data, reviver);
   } catch {
+    return null;
+  }
+}
+
+// add adds change to group, a transaction or the snapshot, and shows it,
+// or holds a new group while paused.
+function add(group, change, isNew) {
+  if (isNew && paused) {
+    held.push(group);
+    if (held.length > MAX_HELD) held.shift();
+  }
+  group.changes.push(change);
+  if (group.article !== null) addChange(group, change);
+  else if (paused) updatePause();
+  else show(group);
+}
+
+function addToSnapshot(change) {
+  const isNew = snapshot === null;
+  if (isNew) {
+    const now = new Date().toISOString();
+    snapshot = { snapshot: true, lsn: "snapshot", commitTime: now, changes: [], rows: 0, article: null };
+    current = null;
+  }
+  if (change.op === "row" && ++snapshot.rows > MAX_SNAPSHOT_ROWS) {
+    if (snapshot.article !== null) snapshot.article.querySelector(".tx-head span").textContent = headText(snapshot);
     return;
   }
+  add(snapshot, change, isNew);
+}
+
+function receive(message) {
+  const change = parse(message);
+  if (change === null) return;
   change.op = message.type;
+  if (change.op === "reset" && change.commit_time === undefined) {
+    addToSnapshot(change); // a reconnected stream starts over
+    return;
+  }
   const id = message.lastEventId;
   const lsn = id.slice(0, id.lastIndexOf(":"));
 
-  if (current === null || current.lsn !== lsn) {
+  const isNew = current === null || current.lsn !== lsn;
+  if (isNew) {
     current = { lsn, commitTime: change.commit_time, changes: [], article: null };
     received++;
     updateCount();
-    if (paused) {
-      held.push(current);
-      if (held.length > MAX_HELD) held.shift();
-    }
   }
-  current.changes.push(change);
-
-  if (current.article !== null) addChange(current, change);
-  else if (paused) updatePause();
-  else show(current);
+  add(current, change, isNew);
 }
 
 for (const name of ["insert", "update", "delete", "reset"]) {
   source.addEventListener(name, receive);
 }
+
+source.addEventListener("snapshot", (message) => {
+  const data = parse(message);
+  if (data === null) return;
+  for (const { pk, row } of data.rows) addToSnapshot({ op: "row", channel: data.channel, pk, row });
+});
+
+source.addEventListener("snapshot-end", () => {
+  snapshot = null; // a reconnected stream starts a new one
+  setStatus("live", "Live");
+});
 
 pauseEl.addEventListener("click", () => {
   paused = !paused;

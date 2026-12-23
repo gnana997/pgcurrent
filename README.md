@@ -74,6 +74,7 @@ pgcurrent -config pgcurrent.yaml [flags]
 | `-publication` | `pgcurrent` | publication selecting the tables to stream |
 | `-addr`   | `$PGCURRENT_ADDR`, or `127.0.0.1:8080` | address to serve HTTP on |
 | `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
+| `-snapshot-conns` | `4` | most database connections reading new clients' [first rows](#the-first-rows) at once |
 | `-tls-cert` | `$PGCURRENT_TLS_CERT` | PEM certificate file, with any intermediate certificates; serves HTTPS when set with `-tls-key` |
 | `-tls-key`  | `$PGCURRENT_TLS_KEY`  | PEM private key file for `-tls-cert` |
 | `-demo`   | on  | serve a page at `/` that shows the stream live; `-demo=false` turns it off |
@@ -221,12 +222,35 @@ reconnects, and with an expired token is refused with
 
 ## Streaming events
 
-`GET /events?channels=orders,order_status` streams the changes on those
-channels as
-[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html),
-in commit order. Without `channels`, the client receives every channel its
+`GET /events?channels=orders,order_status` streams those channels as
+[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html):
+first the rows the client may see, then every change to them, in commit
+order. Without `channels`, the client receives every channel its
 [claims](#authentication) allow; an unknown channel name is answered with
 `400 Bad Request`.
+
+### The first rows
+
+A stream starts with the channels' current rows, in `snapshot` events of up
+to 500 rows each, ordered by primary key. After the last one, a
+`snapshot-end` event for each channel says its rows are complete:
+
+```
+event: snapshot
+data: {"channel":"my_orders","rows":[{"pk":{"id":"1"},"row":{"id":"1","item":"Keyboard","status":"shipped"}},{"pk":{"id":"2"},"row":{"id":"2","item":"USB-C hub","status":"delivered"}}]}
+
+event: snapshot-end
+data: {"channel":"my_orders"}
+
+```
+
+Each row has the same `pk` and `row` as an `insert` would, with the same
+values. Changes follow without a gap and without repeats: each change is
+either already in the rows or sent after them, never both. A client keeps
+a map from key to row: it adds the snapshot's rows, then applies each
+change.
+
+### Changes
 
 Each change is one event, named after what happened:
 
@@ -244,7 +268,7 @@ data: {"channel":"order_status","pk":{"id":"7"},"old_pk":{"id":"6"},"row":{"id":
 | `delete` | a row is deleted | `pk` |
 | `reset`  | the table is truncated: discard every row of the channel | nothing more |
 
-Every event's data has:
+Every change's data has:
 - `channel`;
 - `commit_time`, the time its transaction was committed.
 
@@ -261,22 +285,45 @@ for each. In a browser:
 
 ```js
 const events = new EventSource("http://127.0.0.1:8080/events?channels=order_status");
-for (const name of ["insert", "update", "delete", "reset"]) {
+const rows = new Map(); // by channel and key
+const keyOf = (channel, pk) => channel + " " + JSON.stringify(pk);
+
+events.addEventListener("snapshot", (e) => {
+  const { channel, rows: snapshot } = JSON.parse(e.data);
+  for (const { pk, row } of snapshot) rows.set(keyOf(channel, pk), row);
+});
+events.addEventListener("snapshot-end", (e) => console.log(JSON.parse(e.data).channel, "ready"));
+for (const name of ["insert", "update"]) {
   events.addEventListener(name, (e) => {
-    const change = JSON.parse(e.data);
-    console.log(name, change.channel, change.pk, change.row);
+    const c = JSON.parse(e.data);
+    const before = keyOf(c.channel, c.old_pk ?? c.pk); // where the row was
+    const old = rows.get(before);
+    rows.delete(before);
+    rows.set(keyOf(c.channel, c.pk), c.unchanged ? { ...old, ...c.row } : c.row);
   });
 }
+events.addEventListener("delete", (e) => {
+  const c = JSON.parse(e.data);
+  rows.delete(keyOf(c.channel, c.pk));
+});
+events.addEventListener("reset", (e) => {
+  const { channel } = JSON.parse(e.data);
+  for (const key of rows.keys()) if (key.startsWith(channel + " ")) rows.delete(key);
+});
 ```
 
 Named events reach only listeners for their name, never `onmessage`.
 
-A client receives the transactions committed after it connects. When a stream
-is quiet, a `: ping` comment is sent every 15 seconds so that proxies keep the
-connection open; `EventSource` ignores comments. A client that falls 64
-transactions behind is disconnected, and `EventSource` reconnects
-automatically, but transactions committed while it was disconnected are not
-resent. When pgcurrent stops, every stream ends.
+When a stream is quiet, a `: ping` comment is sent every 15 seconds so that
+proxies keep the connection open; `EventSource` ignores comments.
+
+A client that falls 64 transactions behind is disconnected, as is one that
+receives more than 4,096 transactions while its first rows are read. When
+pgcurrent stops, every stream ends. `EventSource` then reconnects by itself,
+sending the ID of the last event it received. pgcurrent cannot yet resume
+from there: it sends a `reset` event for each channel (without a
+`commit_time`), then a new snapshot, so the client ends up with the current
+rows either way.
 
 ## Output
 
@@ -400,11 +447,21 @@ passed the transaction on. Writes to tables outside the publication produce
 no output, but their WAL is still confirmed, so it does not accumulate on the
 server.
 
+A new client's first rows are read in a `REPEATABLE READ` transaction, on a
+pool of at most `-snapshot-conns` connections; clients beyond that wait
+their turn, so many connecting at once cannot overload the database.
+Meanwhile, the changes the client would receive are held. The snapshot's
+transaction IDs (`pg_current_snapshot()`) tell which of them the rows
+already contain: those are skipped, and the rest are sent after the rows.
+The WAL insert position, read after the snapshot is taken, bounds where
+that check is needed, so it stays exact however long the client stays.
+
 PostgreSQL formats column values according to the session's settings.
 pgcurrent sets `DateStyle`, `IntervalStyle`, `TimeZone` and
-`extra_float_digits` on its own replication connection, so the output does
-not depend on server, database or role defaults. Other sessions are not
-affected.
+`extra_float_digits` on its replication connection and on the connections
+reading first rows, so values do not depend on server, database or role
+defaults, and a row reads the same in a snapshot as in a change. Other
+sessions are not affected.
 
 ## License
 

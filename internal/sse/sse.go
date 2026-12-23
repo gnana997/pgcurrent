@@ -1,8 +1,9 @@
 // Package sse serves channel changes to browsers as Server-Sent Events.
 //
 // A client chooses channels, and values for their filters, with query
-// parameters. Each change
-// is one event, named after what happened (insert, update, delete or
+// parameters. It first receives the rows it may see, as snapshot events,
+// then a snapshot-end event for each channel, then every later change. Each
+// change is one event, named after what happened (insert, update, delete or
 // reset), with JSON data and an ID giving its position: the transaction's
 // commit LSN and the change's index in it, as in "0/1A2B3C8:2". A
 // transaction's events are sent together. Browsers receive them with
@@ -11,17 +12,21 @@ package sse
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/gnana997/pgcurrent/internal/channel"
 	"github.com/gnana997/pgcurrent/internal/hub"
+	"github.com/gnana997/pgcurrent/internal/snapshot"
 )
 
 // clientWriteTimeout bounds each write to a client. A client that stops
@@ -29,6 +34,16 @@ import (
 // since a blocked write never returns to notice that the hub dropped the
 // client.
 const clientWriteTimeout = 10 * time.Second
+
+// snapshotBacklog is how many transactions a client may receive while its
+// snapshot is read, which are sent once it has been. A client that receives
+// more is disconnected, as is one that falls behind live changes.
+const snapshotBacklog = 4096
+
+// A Snapshotter reads the rows each of req's channels holds for a client,
+// all as of one snapshot, and returns the snapshot's cut. It passes the rows
+// to emit in chunks, and stops if emit returns an error.
+type Snapshotter func(ctx context.Context, req channel.Request, emit func(snapshot.Rows) error) (snapshot.Cut, error)
 
 // An Authenticator returns the verified claims of the client making r, and
 // when they expire, or an error if it cannot verify them. The zero time
@@ -42,14 +57,27 @@ type Authenticator func(r *http.Request) (claims channel.Claims, expires time.Ti
 // authenticate returns allow; with a nil authenticate, every client has no
 // claims. Every heartbeat without an event, it sends a comment so idle
 // connections are not closed by proxies.
+//
+// The stream starts with the rows snapshots reads, then sends exactly the
+// changes those rows do not already contain; with a nil snapshots, it
+// starts with the next change. A client that reconnects with the ID of an
+// event it received is first sent a reset event for each channel, since
+// the snapshot that follows replaces its rows.
 func Handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
-	authenticate Authenticator, heartbeat time.Duration) http.Handler {
-	return handler(logger, h, channels, authenticate, heartbeat, clientWriteTimeout)
+	authenticate Authenticator, snapshots Snapshotter, heartbeat time.Duration) http.Handler {
+	return handler(logger, h, channels, authenticate, snapshots, heartbeat,
+		limits{writeTimeout: clientWriteTimeout, backlog: snapshotBacklog})
 }
 
-// handler is Handler with a configurable write timeout.
+// limits bounds what a client may cost.
+type limits struct {
+	writeTimeout time.Duration // see clientWriteTimeout
+	backlog      int           // see snapshotBacklog
+}
+
+// handler is Handler with configurable limits.
 func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
-	authenticate Authenticator, heartbeat, writeTimeout time.Duration) http.Handler {
+	authenticate Authenticator, snapshots Snapshotter, heartbeat time.Duration, limit limits) http.Handler {
 	// http.HandlerFunc is a function type with a ServeHTTP method; this
 	// conversion turns the closure into an http.Handler.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,8 +104,8 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			return
 		}
 
-		// Subscribe before the response starts: every transaction committed
-		// after the client sees the stream open is delivered.
+		// Subscribe before the snapshot is read: every transaction the
+		// snapshot misses is then delivered, or held until it has been read.
 		sub := h.Subscribe(req)
 		defer h.Unsubscribe(sub)
 
@@ -118,43 +146,154 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			expired = timer.C
 		}
 
-		for {
-			var err error
-			select {
-			case batch, ok := <-sub.C():
-				if !ok {
-					return // dropped for falling behind, or the hub stopped
-				}
-				setWriteDeadline(rc, writeTimeout)
-				// All of a transaction's events, then one flush below.
-				if err = writeEvents(w, batch); err == nil {
-					// Any event keeps the connection busy; a ping is only
-					// needed after heartbeat without one.
-					ticker.Reset(heartbeat)
-				}
-			case <-ticker.C:
-				setWriteDeadline(rc, writeTimeout)
-				_, err = io.WriteString(w, ": ping\n\n")
-			case <-r.Context().Done():
-				return // the client disconnected
-			case <-expired:
-				log.Debug("client's token expired")
-				return
-			}
+		// send writes with write and flushes, and reports whether the stream
+		// can go on.
+		send := func(write func(io.Writer) error) bool {
+			setWriteDeadline(rc, limit.writeTimeout)
+			err := write(w)
 			if err == nil {
 				err = rc.Flush()
 			}
 			clearWriteDeadline(rc)
 			if errors.Is(err, errEncode) {
-				log.Error("cannot send transaction", "err", err) // a bug, not the client
-				return
+				log.Error("cannot send event", "err", err) // a bug, not the client
+				return false
 			}
 			if err != nil {
 				log.Debug("write failed", "err", err) // usually the client went away
+				return false
+			}
+			// Any write keeps the connection busy; a ping is only needed
+			// after heartbeat without one.
+			ticker.Reset(heartbeat)
+			return true
+		}
+
+		names := slices.Sorted(maps.Keys(req))
+		if r.Header.Get("Last-Event-ID") != "" &&
+			!send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names) }) {
+			return
+		}
+
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel() // stops the snapshot, if it is still being read
+
+		var (
+			rows    <-chan snapshot.Rows  // the snapshot's rows, while it is read
+			read    <-chan snapshotResult // its cut, once it has been read
+			pending []*channel.Batch      // the transactions received meanwhile
+			cut     *snapshot.Cut         // while transactions may be in it
+		)
+		if snapshots != nil {
+			rows, read = startSnapshot(ctx, snapshots, req)
+		}
+		// deliver reports whether batch is a change the snapshot's rows do
+		// not contain. Transactions arrive in commit order, so once one is
+		// past the cut, every later one is.
+		deliver := func(batch *channel.Batch) bool {
+			if cut == nil {
+				return true
+			}
+			if batch.LSN >= cut.LSN {
+				cut = nil
+				return true
+			}
+			return !cut.Contains(batch.XID, batch.LSN)
+		}
+
+		for {
+			var ok bool
+			select {
+			case rs := <-rows:
+				ok = send(func(w io.Writer) error { return writeSnapshot(w, rs) })
+
+			case res := <-read:
+				rows, read = nil, nil
+				if res.err != nil {
+					if ctx.Err() == nil {
+						log.Warn("cannot read snapshot", "err", res.err)
+					}
+					return
+				}
+				cut = &res.cut
+				held := pending
+				pending = nil
+				ok = send(func(w io.Writer) error {
+					if err := writeChannelEvents(w, "snapshot-end", names); err != nil {
+						return err
+					}
+					for _, batch := range held {
+						if deliver(batch) {
+							if err := writeEvents(w, batch); err != nil {
+								return err
+							}
+						}
+					}
+					return nil
+				})
+
+			case batch, open := <-sub.C():
+				if !open {
+					return // dropped for falling behind, or the hub stopped
+				}
+				switch {
+				case read != nil: // the snapshot is still being read
+					if len(pending) == limit.backlog {
+						log.Warn("client fell behind while its snapshot was read", "transactions", len(pending))
+						return
+					}
+					pending = append(pending, batch)
+					ok = true
+				case deliver(batch):
+					// All of a transaction's events, then one flush.
+					ok = send(func(w io.Writer) error { return writeEvents(w, batch) })
+				default:
+					ok = true // already in the snapshot's rows
+				}
+
+			case <-ticker.C:
+				ok = send(func(w io.Writer) error {
+					_, err := io.WriteString(w, ": ping\n\n")
+					return err
+				})
+			case <-ctx.Done():
+				return // the client disconnected
+			case <-expired:
+				log.Debug("client's token expired")
+				return
+			}
+			if !ok {
 				return
 			}
 		}
 	})
+}
+
+// snapshotResult is the outcome of reading a snapshot.
+type snapshotResult struct {
+	cut snapshot.Cut
+	err error
+}
+
+// startSnapshot reads req's snapshot with snapshots in a new goroutine. It
+// returns the rows, in the order read, and then, once every row has been
+// received, the outcome. Canceling ctx stops the read.
+func startSnapshot(ctx context.Context, snapshots Snapshotter, req channel.Request) (<-chan snapshot.Rows, <-chan snapshotResult) {
+	// Unbuffered, so the outcome cannot overtake the last rows.
+	rows := make(chan snapshot.Rows)
+	read := make(chan snapshotResult, 1) // never blocks, so the goroutine always ends
+	go func() {
+		cut, err := snapshots(ctx, req, func(rs snapshot.Rows) error {
+			select {
+			case rows <- rs:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		read <- snapshotResult{cut, err}
+	}()
+	return rows, read
 }
 
 // setWriteDeadline limits how long the next write and flush may block.
@@ -190,7 +329,7 @@ type eventData struct {
 	CommitTime time.Time      `json:"commit_time"`
 }
 
-// errEncode marks errors from encoding a change, as opposed to writing it
+// errEncode marks errors from encoding an event, as opposed to writing it
 // to the client.
 var errEncode = errors.New("encode change")
 
@@ -217,6 +356,41 @@ func writeEvents(w io.Writer, batch *channel.Batch) error {
 			return fmt.Errorf("%w: %w", errEncode, err)
 		}
 		fmt.Fprintf(&buf, "id: %s:%d\nevent: %s\ndata: %s\n\n", batch.LSN, c.Index, name, data)
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// snapshotData is the data of a snapshot event.
+type snapshotData struct {
+	Channel string         `json:"channel"`
+	Rows    []snapshot.Row `json:"rows"`
+}
+
+// writeSnapshot writes rows as one snapshot event.
+func writeSnapshot(w io.Writer, rows snapshot.Rows) error {
+	data, err := json.Marshal(snapshotData{Channel: rows.Channel, Rows: rows.Rows})
+	if err != nil {
+		return fmt.Errorf("%w: %w", errEncode, err)
+	}
+	_, err = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", data)
+	return err
+}
+
+// channelData is the data of an event about a whole channel.
+type channelData struct {
+	Channel string `json:"channel"`
+}
+
+// writeChannelEvents writes an event named name for each of channels.
+func writeChannelEvents(w io.Writer, name string, channels []string) error {
+	var buf bytes.Buffer
+	for _, c := range channels {
+		data, err := json.Marshal(channelData{Channel: c})
+		if err != nil {
+			return fmt.Errorf("%w: %w", errEncode, err)
+		}
+		fmt.Fprintf(&buf, "event: %s\ndata: %s\n\n", name, data)
 	}
 	_, err := w.Write(buf.Bytes())
 	return err

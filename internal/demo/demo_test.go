@@ -126,8 +126,14 @@ func TestScriptInsertsText(t *testing.T) {
 	if strings.Contains(script, "onmessage") {
 		t.Error("app.js uses onmessage, which receives no named events")
 	}
-	if !strings.Contains(script, `["insert", "update", "delete", "reset"]`) {
-		t.Error("app.js does not listen for each event name")
+	for _, listens := range []string{
+		`["insert", "update", "delete", "reset"]`,
+		`addEventListener("snapshot",`,
+		`addEventListener("snapshot-end",`,
+	} {
+		if !strings.Contains(script, listens) {
+			t.Errorf("app.js does not listen for every event name: no %s", listens)
+		}
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -34,6 +35,7 @@ import (
 	"github.com/gnana997/pgcurrent/internal/demo"
 	"github.com/gnana997/pgcurrent/internal/hub"
 	"github.com/gnana997/pgcurrent/internal/replication"
+	"github.com/gnana997/pgcurrent/internal/snapshot"
 	"github.com/gnana997/pgcurrent/internal/sse"
 )
 
@@ -44,6 +46,8 @@ const (
 	// heartbeat is how long a stream may stay silent before a comment is
 	// sent; proxies often close connections idle for 60 seconds.
 	heartbeat = 15 * time.Second
+	// defaultSnapshotConns is the default for -snapshot-conns.
+	defaultSnapshotConns = 4
 	// shutdownTimeout bounds how long open connections get to finish.
 	shutdownTimeout = 5 * time.Second
 )
@@ -62,10 +66,15 @@ func main() {
 	flag.StringVar(&opts.config, "config", os.Getenv("PGCURRENT_CONFIG"), "YAML file defining the channels clients can subscribe to (required)")
 	flag.StringVar(&opts.publication, "publication", "pgcurrent", "publication selecting the tables to stream")
 	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the temporary replication slot")
+	flag.IntVar(&opts.snapshotConns, "snapshot-conns", defaultSnapshotConns, "most database connections reading new clients' first rows at once")
 	flag.BoolVar(&opts.demo, "demo", true, "serve a page at / that shows the stream live; -demo=false to turn it off")
 	stdout := flag.Bool("stdout", false, "also write each transaction to stdout as one line of JSON")
 	verbose := flag.Bool("v", false, "verbose: also log keepalives, status updates and client connections")
 	flag.Parse()
+	if opts.snapshotConns < 1 || opts.snapshotConns > math.MaxInt32 {
+		fmt.Fprintln(os.Stderr, "-snapshot-conns must be at least 1")
+		os.Exit(2)
+	}
 
 	if *stdout {
 		opts.stdout = os.Stdout
@@ -94,11 +103,15 @@ type options struct {
 	config      string // channel configuration file, loaded by run into channels
 	publication string
 	slot        string
-	tlsCert     string              // certificate file; HTTPS is served when set
-	tlsKey      string              // private key file for tlsCert
-	demo        bool                // serve the demo page at /
-	stdout      io.Writer           // if not nil, each transaction is also written here as one line of JSON
-	getenv      func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
+	// snapshotConns is the most connections reading snapshots at once:
+	// clients beyond that wait their turn, so many connecting together
+	// cannot overload the database. Zero means defaultSnapshotConns.
+	snapshotConns int
+	tlsCert       string              // certificate file; HTTPS is served when set
+	tlsKey        string              // private key file for tlsCert
+	demo          bool                // serve the demo page at /
+	stdout        io.Writer           // if not nil, each transaction is also written here as one line of JSON
+	getenv        func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
 
 	// Set by run from the configuration.
 	channels     *channel.Set      // the channels clients can subscribe to, with their tables' keys
@@ -195,6 +208,19 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Connections are opened when first needed; the pool is closed after
+	// the server, once every stream has ended.
+	conns := opts.snapshotConns
+	if conns == 0 {
+		conns = defaultSnapshotConns
+	}
+	pool, err := snapshot.NewPool(opts.dbURL, int32(conns))
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	snapshots := snapshot.NewReader(pool, opts.channels)
+
 	h := hub.New(subscriberBuffer, channel.NewIndex(opts.channels))
 	hubIn := make(chan *channel.Batch)
 	hubDone := make(chan struct{})
@@ -204,7 +230,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, opts.authenticate, heartbeat))
+	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, opts.authenticate, snapshots.Read, heartbeat))
 	if opts.demo {
 		mux.Handle("GET /", demo.Handler())
 	}
@@ -288,7 +314,7 @@ loop:
 		httpErr = fmt.Errorf("http shutdown: %w", err)
 	}
 
-	err := <-streamErr
+	err = <-streamErr
 	switch {
 	case httpErr != nil:
 		return httpErr

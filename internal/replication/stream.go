@@ -310,18 +310,7 @@ func replicationConnConfig(connString string) (*pgconn.Config, error) {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 	cfg.RuntimeParams["replication"] = "database"
-
-	// Setting names are case-insensitive, so drop any spelling of a pinned
-	// setting from the connection string before adding ours. (Deleting map
-	// entries while ranging over the map is allowed in Go.)
-	for name := range cfg.RuntimeParams {
-		if _, pinned := sessionSettings[strings.ToLower(name)]; pinned {
-			delete(cfg.RuntimeParams, name)
-		}
-	}
-	for name, value := range sessionSettings {
-		cfg.RuntimeParams[name] = value
-	}
+	PinSettings(cfg.RuntimeParams)
 	return cfg, nil
 }
 

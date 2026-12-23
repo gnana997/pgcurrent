@@ -222,6 +222,7 @@ p.empty { margin-top: 0; margin-bottom: 0.25rem; }
 .op-update .op { color: var(--update); }
 .op-delete .op { color: var(--delete); }
 .op-reset .op { color: var(--reset); }
+.op-row .op { color: var(--muted); }
 
 .channel { font-weight: 600; }
 .key {

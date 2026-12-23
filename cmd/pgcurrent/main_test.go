@@ -423,9 +423,22 @@ func TestRunAuthIntegration(t *testing.T) {
 		}
 		return s
 	}
+	// Rows from before anyone connects, which each receives in a snapshot.
+	if _, err := admin.Exec(t.Context(),
+		"INSERT INTO "+table+" (id, owner) VALUES (1000, 'alice'), (1001, 'bob'), (1002, 'carol')"); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
 	// Alice sends her token in a header, Bob his in the cookie browsers use.
 	alice := openEvents(t, url, http.Header{"Authorization": {"Bearer " + token("alice")}})
 	bob := openEvents(t, url, http.Header{"Cookie": {"pgcurrent_token=" + token("bob")}})
+	for name, lines := range map[string]<-chan string{"alice": alice, "bob": bob} {
+		want := map[string]string{"alice": "1000", "bob": "1001"}[name]
+		data := readSnapshot(t, lines)
+		if len(data) != 1 || !strings.Contains(data[0], `"rows":[{"pk":{"id":`+want+`},"row":{"id":`+want+`,"owner":"`+name+`"}}]`) {
+			t.Errorf("%s's snapshot: %q, want only row %s", name, data, want)
+		}
+	}
 
 	// Insert a row for each in one transaction, every half second, until
 	// both have received one: rows committed before the slot exists are
@@ -453,14 +466,45 @@ func TestRunAuthIntegration(t *testing.T) {
 	stop()
 }
 
+// readSnapshot reads lines, a stream's event and data lines, up to and
+// including its snapshot-end event, and returns the data of its snapshot
+// events.
+func readSnapshot(t *testing.T, lines <-chan string) []string {
+	t.Helper()
+	var data []string
+	event := ""
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatal("stream ended before snapshot-end")
+			}
+			if name, ok := strings.CutPrefix(line, "event: "); ok {
+				event = name
+			} else if d, ok := strings.CutPrefix(line, "data: "); ok {
+				switch event {
+				case "snapshot":
+					data = append(data, d)
+				case "snapshot-end":
+					return data
+				default:
+					t.Fatalf("%s event before snapshot-end: %s", event, d)
+				}
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("no snapshot-end within 10s")
+		}
+	}
+}
+
 // checkOwner checks line, an event or data line from owner's stream, and
 // returns 1 if it is a data line with owner's row. It fails the test if the
 // row is someone else's.
 func checkOwner(t *testing.T, owner, line string) int {
 	t.Helper()
 	data, ok := strings.CutPrefix(line, "data: ")
-	if !ok {
-		return 0
+	if !ok || !strings.Contains(data, `"row":`) {
+		return 0 // not a change to a row
 	}
 	if !strings.Contains(data, `"owner":"`+owner+`"`) {
 		t.Errorf("%s received %s", owner, data)
@@ -604,7 +648,9 @@ func insertUntilReceived(t *testing.T, ctx context.Context, dsn string, lines <-
 			}
 			if name, ok := strings.CutPrefix(line, "event: "); ok {
 				event = name // the data line follows
-			} else if strings.Contains(line, prefix) {
+			} else if event != "snapshot" && strings.Contains(line, prefix) {
+				// A row inserted before the snapshot arrives in it; wait
+				// for one that arrives as a change.
 				return event, line
 			}
 		case <-deadline:

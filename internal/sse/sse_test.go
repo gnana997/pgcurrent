@@ -21,6 +21,7 @@ import (
 	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/gnana997/pgcurrent/internal/channel"
 	"github.com/gnana997/pgcurrent/internal/hub"
+	"github.com/gnana997/pgcurrent/internal/snapshot"
 )
 
 // testChannels has two channels on one table, and two on another, one of
@@ -182,18 +183,25 @@ type fixture struct {
 
 // fixtureConfig configures newFixtureWith.
 type fixtureConfig struct {
-	heartbeat    time.Duration
-	writeTimeout time.Duration
-	http2        bool // serve over TLS with HTTP/2 instead of plain HTTP/1.1
+	heartbeat time.Duration
+	limits    limits
+	snapshots Snapshotter // nil: streams start with the next change
+	http2     bool        // serve over TLS with HTTP/2 instead of plain HTTP/1.1
 }
 
 func newFixture(t *testing.T, heartbeat time.Duration) *fixture {
 	t.Helper()
-	return newFixtureWith(t, fixtureConfig{heartbeat: heartbeat, writeTimeout: clientWriteTimeout})
+	return newFixtureWith(t, fixtureConfig{heartbeat: heartbeat})
 }
 
 func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 	t.Helper()
+	if cfg.limits.writeTimeout == 0 {
+		cfg.limits.writeTimeout = clientWriteTimeout
+	}
+	if cfg.limits.backlog == 0 {
+		cfg.limits.backlog = snapshotBacklog
+	}
 
 	channels := parseChannels(t)
 	f := &fixture{
@@ -208,7 +216,7 @@ func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 		close(hubDone)
 	}()
 
-	events := handler(slog.New(slog.DiscardHandler), f.hub, f.channels, authenticate, cfg.heartbeat, cfg.writeTimeout)
+	events := handler(slog.New(slog.DiscardHandler), f.hub, f.channels, authenticate, cfg.snapshots, cfg.heartbeat, cfg.limits)
 	var handledOnce sync.Once
 	mux := http.NewServeMux()
 	mux.Handle("GET /events", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -424,6 +432,7 @@ type received struct {
 		Channel string         `json:"channel"`
 		PK      map[string]any `json:"pk"`
 		Row     map[string]any `json:"row"`
+		Rows    []snapshot.Row `json:"rows"`
 	}
 }
 
@@ -431,12 +440,14 @@ type received struct {
 func (s *stream) nextEvent(t *testing.T) received {
 	t.Helper()
 	var ev received
-	var ok bool
-	if ev.id, ok = strings.CutPrefix(s.next(t), "id: "); !ok {
-		t.Fatal("want an event's id line")
+	line := s.next(t)
+	if id, ok := strings.CutPrefix(line, "id: "); ok {
+		ev.id = id // events about positions have one
+		line = s.next(t)
 	}
-	if ev.name, ok = strings.CutPrefix(s.next(t), "event: "); !ok {
-		t.Fatal("want an event's event line")
+	var ok bool
+	if ev.name, ok = strings.CutPrefix(line, "event: "); !ok {
+		t.Fatalf("line = %q, want an event's id or event line", line)
 	}
 	data, ok := strings.CutPrefix(s.next(t), "data: ")
 	if !ok {
@@ -636,9 +647,9 @@ func TestHandlerOverHTTP2(t *testing.T) {
 	t.Parallel()
 
 	f := newFixtureWith(t, fixtureConfig{
-		heartbeat:    50 * time.Millisecond,
-		writeTimeout: 20 * time.Millisecond, // expires long before the next write
-		http2:        true,
+		heartbeat: 50 * time.Millisecond,
+		limits:    limits{writeTimeout: 20 * time.Millisecond}, // expires long before the next write
+		http2:     true,
 	})
 	s := f.open(t)
 	if s.resp.ProtoMajor != 2 {
