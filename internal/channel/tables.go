@@ -14,6 +14,9 @@ type Table struct {
 	// primary key), "full" (every column), "index" or "nothing".
 	ReplicaIdentity string
 	Types           map[string]string // column type names by column, as in pg_type.typname
+	// OutOfLine holds the columns whose values PostgreSQL may store out of
+	// line (TOAST): those with a storage mode other than plain.
+	OutOfLine map[string]bool
 }
 
 // filterKinds are the column types filters support, and how their values
@@ -36,8 +39,14 @@ var filterKinds = map[string]valueKind{
 // must include it. A filter column must be of a type in filterKinds and,
 // unless the replica identity is "full", part of the primary key: an update
 // that moves a row out of a client's filter is only seen if PostgreSQL
-// sends the column's old value. Every problem found is reported, not only
-// the first.
+// sends the column's old value.
+//
+// PostgreSQL leaves a value stored out of line out of an update that does
+// not change it. A client keeps the value it has, but a client the update
+// moves the row to has none, so a filtered channel's columns outside the
+// key must not be stored out of line, unless the replica identity is
+// "full": the old row then holds the value. Every problem found is
+// reported, not only the first.
 func (s *Set) WithTables(tables map[string]Table) (*Set, error) {
 	out := &Set{
 		byName:  make(map[string]*Channel, len(s.byName)),
@@ -97,6 +106,14 @@ func (c *Channel) setTable(t Table) []error {
 		if t.ReplicaIdentity == "default" && !slices.Contains(c.PK, f.Column) {
 			errs = append(errs, fmt.Errorf("channel %q: filter column %q is not in the primary key of %s, so updates moving rows out of the filter would go unseen; filter on a key column, or use REPLICA IDENTITY FULL",
 				c.Name, f.Column, c.QualifiedTable()))
+		}
+	}
+	if len(c.Filters) > 0 && t.ReplicaIdentity == "default" {
+		for _, col := range c.Columns {
+			if t.OutOfLine[col] && !slices.Contains(c.PK, col) {
+				errs = append(errs, fmt.Errorf("channel %q: column %q of %s may be stored out of line (TOAST), and an update moving a row into a client's filter would then not carry it; use REPLICA IDENTITY FULL, leave the column out, or ALTER COLUMN ... SET STORAGE PLAIN",
+					c.Name, col, c.QualifiedTable()))
+			}
 		}
 	}
 	return errs

@@ -1,6 +1,8 @@
 package channel
 
 import (
+	"maps"
+
 	"github.com/gnana997/pgcurrent/internal/change"
 )
 
@@ -126,6 +128,20 @@ func (ch Change) forAllowed(filters []Filter, a Allowed) (Change, bool) {
 		ch.Op = change.Insert
 		ch.OldPK = nil
 		ch.before = nil
+		if len(ch.Unchanged) > 0 {
+			// The client has no previous values to keep: send them.
+			// WithTables makes sure the old row has them.
+			ch.Row = maps.Clone(ch.Row) // shared with other subscribers
+			var missing []string
+			for _, col := range ch.Unchanged {
+				if v, ok := ch.previous[col]; ok {
+					ch.Row[col] = v
+				} else {
+					missing = append(missing, col)
+				}
+			}
+			ch.Unchanged = missing
+		}
 		return ch, true
 	case before: // deleted, or moved out
 		pk := ch.PK

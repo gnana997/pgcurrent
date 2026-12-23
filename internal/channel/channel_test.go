@@ -155,6 +155,15 @@ func table(pk []string, columns ...string) Table {
 	return t
 }
 
+// outOfLine returns t with columns marked as possibly stored out of line.
+func outOfLine(t Table, columns ...string) Table {
+	t.OutOfLine = make(map[string]bool)
+	for _, c := range columns {
+		t.OutOfLine[c] = true
+	}
+	return t
+}
+
 // full returns t with replica identity "full".
 func full(t Table) Table {
 	t.ReplicaIdentity = "full"
@@ -228,6 +237,28 @@ channels:
 	mustWithTables(t, parsed, map[string]Table{"public.orders": keyed})
 }
 
+// TestWithTablesOutOfLine checks when columns stored out of line are
+// allowed: in a channel without a filter, in the key, or with REPLICA
+// IDENTITY FULL.
+func TestWithTablesOutOfLine(t *testing.T) {
+	t.Parallel()
+
+	filtered := "channels:\n  a:\n    table: t\n    columns: [owner, id, body]\n    filter:\n      owner: { claim: sub }\n"
+	keyed := outOfLine(table([]string{"owner", "id"}, "owner:text", "id:int8", "body:text"), "owner")
+	for name, tc := range map[string]struct {
+		config string
+		table  Table
+	}{
+		"in the key":      {filtered, keyed},
+		"full":            {filtered, full(outOfLine(keyed, "owner", "body"))},
+		"without filters": {"channels:\n  a:\n    table: t\n    columns: [owner, id, body]\n", outOfLine(keyed, "owner", "body")},
+	} {
+		if _, err := mustParse(t, tc.config).WithTables(map[string]Table{"public.t": tc.table}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestWithTablesErrors(t *testing.T) {
 	t.Parallel()
 
@@ -278,6 +309,12 @@ func TestWithTablesErrors(t *testing.T) {
 			config: "channels:\n  a:\n    table: t\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n",
 			table:  table([]string{"id"}, "id:int8", "user_id:text"),
 			want:   []string{`filter column "user_id" is not in the primary key of public.t`, "REPLICA IDENTITY FULL"},
+		},
+		{
+			name:   "out-of-line column of a filtered channel",
+			config: "channels:\n  a:\n    table: t\n    columns: [owner, id, body]\n    filter:\n      owner: { claim: sub }\n",
+			table:  outOfLine(table([]string{"owner", "id"}, "owner:text", "id:int8", "body:text"), "owner", "body"),
+			want:   []string{`column "body" of public.t may be stored out of line`, "REPLICA IDENTITY FULL"},
 		},
 		{
 			name:   "every problem reported",

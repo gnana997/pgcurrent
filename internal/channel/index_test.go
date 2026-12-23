@@ -169,6 +169,33 @@ func TestIndexRowMovesBetweenSubscribers(t *testing.T) {
 	})
 }
 
+// TestIndexMovedRowUnchangedValues checks that a row moved to a
+// subscriber carries the values PostgreSQL left out of the new row as
+// unchanged, taken from the old row, while subscribers who had the row
+// still get them as unchanged.
+func TestIndexMovedRowUnchangedValues(t *testing.T) {
+	t.Parallel()
+
+	s, x := newIndex(t)
+	b := s.Route(tx(change.Event{
+		Op: change.Update, Table: "orders",
+		Old:       map[string]any{"id": "1", "user_id": "alice", "team": int32(1), "status": "a long status"},
+		New:       map[string]any{"id": "1", "user_id": "bob", "team": int32(1)},
+		Unchanged: []string{"status"},
+	}))
+	got := make(map[uint64]Change)
+	x.Match(b, func(id uint64, b *Batch) { got[id] = b.Changes[0] })
+	if c := got[bob]; c.Op != change.Insert || c.Row["status"] != "a long status" || len(c.Unchanged) != 0 {
+		t.Errorf("bob got %s %v unchanged %v, want an insert with the status", c.Op, c.Row, c.Unchanged)
+	}
+	if c := got[everyone]; c.Op != change.Update || c.Row["status"] != nil || !slices.Equal(c.Unchanged, []string{"status"}) {
+		t.Errorf("everyone got %s %v unchanged %v, want an update with status unchanged", c.Op, c.Row, c.Unchanged)
+	}
+	if c := b.Changes[0]; c.Channel != "my_orders" || c.Row["status"] != nil {
+		t.Errorf("routed change %s %v, want my_orders' unmodified", c.Channel, c.Row)
+	}
+}
+
 func TestIndexUpdateWithinFilter(t *testing.T) {
 	t.Parallel()
 

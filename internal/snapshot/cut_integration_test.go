@@ -166,7 +166,7 @@ func TestCutMatchesStream(t *testing.T) {
 	reader := connect()
 	for range 20 {
 		time.Sleep(time.Duration(10+rand.IntN(40)) * time.Millisecond)
-		tx, cut, err := Begin(ctx, reader)
+		tx, cut, err := Begin(ctx, reader, []pgx.Identifier{{name}})
 		if err != nil {
 			t.Fatal(err)
 		}

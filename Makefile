@@ -1,4 +1,4 @@
-.PHONY: db-up db-down db-reset psql run token build test test-integration bench lint changes
+.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench lint changes
 
 db-up:            ## start Postgres and wait until healthy
 	docker compose up -d --wait
@@ -36,6 +36,11 @@ test:             ## unit tests (integration tests are skipped)
 
 test-integration: db-up  ## all tests, including those that need the dev database
 	PGCURRENT_TEST_DB='$(TEST_DB)' go test -race -count=1 ./...
+
+CHECKS ?= 10000
+
+handoff-test: db-up  ## the snapshot handoff property test, over CHECKS random histories
+	PGCURRENT_TEST_DB='$(TEST_DB)' go test -count=1 -timeout 60m -run '^TestHandoffProperty$$' ./cmd/pgcurrent -rapid.checks=$(CHECKS)
 
 BENCH ?= .
 

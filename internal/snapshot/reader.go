@@ -59,7 +59,21 @@ func NewPool(url string, size int32) (*pgxpool.Pool, error) {
 // channel at a time, by name, in chunks of rows ordered by primary key.
 // Their values are as change events carry them.
 func (r *Reader) Read(ctx context.Context, req channel.Request, emit func(Rows) error) (Cut, error) {
-	tx, cut, err := Begin(ctx, r.db)
+	names := slices.Sorted(maps.Keys(req))
+	channels := make([]*channel.Channel, len(names))
+	var tables []pgx.Identifier
+	for i, name := range names {
+		c, ok := r.channels.Lookup(name)
+		if !ok {
+			return Cut{}, fmt.Errorf("unknown channel %q", name)
+		}
+		channels[i] = c
+		t := pgx.Identifier{c.Schema, c.Table}
+		if !slices.ContainsFunc(tables, func(u pgx.Identifier) bool { return slices.Equal(t, u) }) {
+			tables = append(tables, t)
+		}
+	}
+	tx, cut, err := Begin(ctx, r.db, tables)
 	if err != nil {
 		return Cut{}, err
 	}
@@ -67,13 +81,9 @@ func (r *Reader) Read(ctx context.Context, req channel.Request, emit func(Rows) 
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
 	values := replication.NewValues()
-	for _, name := range slices.Sorted(maps.Keys(req)) {
-		c, ok := r.channels.Lookup(name)
-		if !ok {
-			return Cut{}, fmt.Errorf("unknown channel %q", name)
-		}
-		if err := readChannel(ctx, tx, values, c, req[name], emit); err != nil {
-			return Cut{}, fmt.Errorf("channel %q: %w", name, err)
+	for i, c := range channels {
+		if err := readChannel(ctx, tx, values, c, req[names[i]], emit); err != nil {
+			return Cut{}, fmt.Errorf("channel %q: %w", names[i], err)
 		}
 	}
 	return cut, nil

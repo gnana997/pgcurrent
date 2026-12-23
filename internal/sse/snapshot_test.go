@@ -81,6 +81,7 @@ func TestHandlerSnapshotThenChanges(t *testing.T) {
 	snap := newFakeSnapshot(testCut, orderRows)
 	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
 	s := f.openChannels(t, "orders")
+	s.resets(t, "orders")
 
 	ev := s.nextEvent(t)
 	if ev.id != "" || ev.name != "snapshot" || ev.data.Channel != "orders" || !reflect.DeepEqual(ev.data.Rows, orderRows.Rows) {
@@ -90,11 +91,13 @@ func TestHandlerSnapshotThenChanges(t *testing.T) {
 		t.Errorf("snapshot of %v, want orders", req)
 	}
 
-	// While the snapshot is read: more transactions than the hub holds for
-	// a client, so they must be taken from it meanwhile. Even ones are in
-	// the snapshot, odd ones are not, and so is the one still running.
+	// While the snapshot is read (no more than the hub holds for a client,
+	// so that it never drops this one however slowly the handler runs;
+	// TestHandlerSnapshotBacklog checks they are taken from the hub
+	// meanwhile): even ones are in the snapshot, odd ones are not, nor is
+	// the one still running when it was taken.
 	var want []string
-	for i := range 20 {
+	for i := range 6 {
 		lsn := change.LSN(0x100 + i*0x10)
 		xid := uint32(90 + i) // seen: below Xmax, and not 105
 		if i%2 == 1 {
@@ -137,6 +140,7 @@ func TestHandlerSnapshotBacklog(t *testing.T) {
 		snap := newFakeSnapshot(testCut, orderRows)
 		f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read, limits: limits{backlog: 3}})
 		s := f.openChannels(t, "orders")
+		s.resets(t, "orders")
 		s.nextEvent(t) // the rows: the snapshot is being read
 		for i := range n {
 			f.send(t, insertBy(200, change.LSN(0x100+i), "orders"))
@@ -167,6 +171,7 @@ func TestHandlerSnapshotError(t *testing.T) {
 	close(snap.release)
 	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
 	s := f.openChannels(t, "orders")
+	s.resets(t, "orders")
 	s.nextEvent(t) // the rows
 	deadline := time.After(2 * time.Second)
 	for {
@@ -199,6 +204,7 @@ func TestHandlerSnapshotRowsBeforeEnd(t *testing.T) {
 	close(snap.release)
 	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
 	s := f.openChannels(t, "orders")
+	s.resets(t, "orders")
 	for i := range chunks {
 		ev := s.nextEvent(t)
 		if ev.name != "snapshot" || len(ev.data.Rows) != 1 || ev.data.Rows[0].PK["id"] != fmt.Sprint(i) {
@@ -218,6 +224,7 @@ func TestHandlerStopsSnapshot(t *testing.T) {
 	snap := newFakeSnapshot(testCut, orderRows)
 	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
 	s := f.openChannels(t, "orders")
+	s.resets(t, "orders")
 	s.nextEvent(t)
 	s.cancel()
 	select {
@@ -230,31 +237,47 @@ func TestHandlerStopsSnapshot(t *testing.T) {
 	}
 }
 
-// TestHandlerResetsOnReconnect checks that a client reconnecting with the
-// ID of an event it received is told to discard each channel's rows before
-// its new snapshot, and that the snapshot is of what its claims allow.
-func TestHandlerResetsOnReconnect(t *testing.T) {
+// TestHandlerResets checks that every stream tells the client to discard
+// each channel's rows before its snapshot, whether or not it reconnects
+// with the ID of an event it received: one whose earlier stream ended
+// before any ID, partway through its snapshot, holds rows too. It also
+// checks that the snapshot is of what the client's claims allow.
+func TestHandlerResets(t *testing.T) {
 	t.Parallel()
 
-	snap := newFakeSnapshot(testCut, orderRows)
-	close(snap.release)
-	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
-	s := f.openWith(t, f.url+"?channels=org_users,orders", http.Header{
-		"Authorization": {"Org a"},
-		"Last-Event-Id": {"0/100:0"},
-	})
-	var got []string
-	for range 5 {
-		ev := s.nextEvent(t)
-		got = append(got, ev.name+" "+ev.data.Channel)
+	for _, lastID := range []string{"", "0/100:0"} {
+		snap := newFakeSnapshot(testCut, orderRows)
+		close(snap.release)
+		f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
+		header := http.Header{"Authorization": {"Org a"}}
+		if lastID != "" {
+			header.Set("Last-Event-ID", lastID)
+		}
+		s := f.openWith(t, f.url+"?channels=org_users,orders", header)
+		var got []string
+		for range 5 {
+			ev := s.nextEvent(t)
+			got = append(got, ev.name+" "+ev.data.Channel)
+		}
+		want := []string{"reset orders", "reset org_users", "snapshot orders", "snapshot-end orders", "snapshot-end org_users"}
+		if !slices.Equal(got, want) {
+			t.Errorf("Last-Event-ID %q: events %q, want %q", lastID, got, want)
+		}
+		want2 := channel.Request{"orders": channel.Allowed{}, "org_users": channel.Allowed{"org": {"a": true}}}
+		if req := <-snap.reqs; fmt.Sprint(req) != fmt.Sprint(want2) {
+			t.Errorf("snapshot of %v, want %v", req, want2)
+		}
 	}
-	want := []string{"reset orders", "reset org_users", "snapshot orders", "snapshot-end orders", "snapshot-end org_users"}
-	if !slices.Equal(got, want) {
-		t.Errorf("events %q, want %q", got, want)
-	}
-	want2 := channel.Request{"orders": channel.Allowed{}, "org_users": channel.Allowed{"org": {"a": true}}}
-	if req := <-snap.reqs; fmt.Sprint(req) != fmt.Sprint(want2) {
-		t.Errorf("snapshot of %v, want %v", req, want2)
+}
+
+// resets reads the reset events that start a stream with a snapshot, one
+// for each of channels, in order.
+func (s *stream) resets(t *testing.T, channels ...string) {
+	t.Helper()
+	for _, name := range channels {
+		if ev := s.nextEvent(t); ev.name != "reset" || ev.id != "" || ev.data.Channel != name || ev.data.CommitTime != "" {
+			t.Fatalf("event %+v, want a reset of %s without an ID or commit time", ev, name)
+		}
 	}
 }
 

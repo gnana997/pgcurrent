@@ -1,8 +1,9 @@
 // Package sse serves channel changes to browsers as Server-Sent Events.
 //
 // A client chooses channels, and values for their filters, with query
-// parameters. It first receives the rows it may see, as snapshot events,
-// then a snapshot-end event for each channel, then every later change. Each
+// parameters. It first receives a reset event for each channel, then the
+// rows it may see, as snapshot events, then a snapshot-end event for each
+// channel, then every later change. Each
 // change is one event, named after what happened (insert, update, delete or
 // reset), with JSON data and an ID giving its position: the transaction's
 // commit LSN and the change's index in it, as in "0/1A2B3C8:2". A
@@ -58,11 +59,13 @@ type Authenticator func(r *http.Request) (claims channel.Claims, expires time.Ti
 // claims. Every heartbeat without an event, it sends a comment so idle
 // connections are not closed by proxies.
 //
-// The stream starts with the rows snapshots reads, then sends exactly the
-// changes those rows do not already contain; with a nil snapshots, it
-// starts with the next change. A client that reconnects with the ID of an
-// event it received is first sent a reset event for each channel, since
-// the snapshot that follows replaces its rows.
+// The stream starts with a reset event for each channel and the rows
+// snapshots reads, then sends exactly the changes those rows do not already
+// contain. The resets are for a client that reconnects: the rows replace
+// whatever it holds, however much of an earlier stream it received, and
+// snapshot events carry no ID to tell. With a nil snapshots, the stream
+// starts with the next change, after resets only for a client that
+// reconnects with the ID of an event it received.
 func Handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
 	authenticate Authenticator, snapshots Snapshotter, heartbeat time.Duration) http.Handler {
 	return handler(logger, h, channels, authenticate, snapshots, heartbeat,
@@ -170,7 +173,7 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		}
 
 		names := slices.Sorted(maps.Keys(req))
-		if r.Header.Get("Last-Event-ID") != "" &&
+		if (snapshots != nil || r.Header.Get("Last-Event-ID") != "") &&
 			!send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names) }) {
 			return
 		}
@@ -217,6 +220,7 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 				}
 				cut = &res.cut
 				held := pending
+				log.Debug("snapshot read", "snapshot", cut.Snapshot.String(), "lsn", cut.LSN.String(), "held", len(held))
 				pending = nil
 				ok = send(func(w io.Writer) error {
 					if err := writeChannelEvents(w, "snapshot-end", names); err != nil {

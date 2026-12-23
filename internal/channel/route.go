@@ -36,6 +36,10 @@ type Change struct {
 	// and PostgreSQL did not send (large, TOASTed values). They are
 	// missing from Row.
 	Unchanged []string
+	// previous holds the values of Unchanged's columns that the old row
+	// has, as with REPLICA IDENTITY FULL: a client the update moves the
+	// row to has no values to keep.
+	previous map[string]any
 
 	// before and after hold the row's values in the channel's filter
 	// columns, in the order of its Filters, before and after the change.
@@ -89,6 +93,12 @@ func (c *Channel) change(i int, ev change.Event) Change {
 		for _, col := range ev.Unchanged {
 			if c.columns[col] {
 				ch.Unchanged = append(ch.Unchanged, col)
+				if v, ok := ev.Old[col]; ok {
+					if ch.previous == nil {
+						ch.previous = make(map[string]any)
+					}
+					ch.previous[col] = v
+				}
 			}
 		}
 		// Without an old row, the replica identity did not change, and so

@@ -106,6 +106,17 @@ func TestCheckIntegration(t *testing.T) {
 			wantPK: []string{"b", "a"},
 		},
 		{
+			// note is text, which may be stored out of line; price, numeric, too.
+			name: "filtered channel with a column stored out of line", publication: keyed,
+			config: "channels:\n  a:\n    table: " + keyed + "\n    columns: [a, b, note]\n    filter:\n      a: { claim: sub }\n",
+			want:   []string{`column "note" of public.` + keyed + ` may be stored out of line`},
+		},
+		{
+			name: "filtered channel with a column stored out of line, full", publication: full,
+			config: "channels:\n  a:\n    table: " + full + "\n    columns: [id, owner]\n    filter:\n      id: { claim: sub }\n",
+			wantPK: []string{"id"},
+		},
+		{
 			name: "filter outside the key", publication: keyed,
 			config: "channels:\n  a:\n    table: " + keyed + "\n    columns: [a, b]\n    filter:\n      note: { claim: sub }\n",
 			want:   []string{`filter column "note" is not in the primary key of public.` + keyed},

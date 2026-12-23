@@ -483,6 +483,10 @@ func readSnapshot(t *testing.T, lines <-chan string) []string {
 				event = name
 			} else if d, ok := strings.CutPrefix(line, "data: "); ok {
 				switch event {
+				case "reset": // every stream starts with one per channel
+					if len(data) > 0 {
+						t.Fatalf("reset after snapshot rows: %s", d)
+					}
 				case "snapshot":
 					data = append(data, d)
 				case "snapshot-end":

@@ -237,3 +237,91 @@ func TestReaderChunks(t *testing.T) {
 		t.Errorf("read %d rows, want %d", want-1, n)
 	}
 }
+
+// TestReaderTruncate checks that a TRUNCATE made while a snapshot is read
+// does not empty the tables it has yet to read: TRUNCATE keeps no old rows
+// for older snapshots, so it must wait for the read to end.
+func TestReaderTruncate(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+	ctx := t.Context()
+	stamp := time.Now().UnixNano()
+	first, second := fmt.Sprintf("reader_truncate_a_%d", stamp), fmt.Sprintf("reader_truncate_b_%d", stamp)
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP TABLE IF EXISTS "+first+", "+second); err != nil {
+			t.Errorf("drop tables: %v", err)
+		}
+		_ = admin.Close(context.Background())
+	})
+	for _, name := range []string{first, second} {
+		if _, err := admin.Exec(ctx, "CREATE TABLE "+name+" (id int PRIMARY KEY); INSERT INTO "+name+" VALUES (1), (2)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	channels, err := channel.Parse(strings.NewReader("channels:\n  a:\n    table: " + first + "\n    columns: [id]\n  b:\n    table: " + second + "\n    columns: [id]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyed := channel.Table{PK: []string{"id"}, ReplicaIdentity: "default", Types: map[string]string{"id": "int4"}}
+	if channels, err = channels.WithTables(map[string]channel.Table{"public." + first: keyed, "public." + second: keyed}); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewPool(dsn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	watch, err := pgx.Connect(ctx, dsn) // the pool's connection is reading
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watch.Close(context.Background()) }()
+
+	// Once the first channel's rows are read, the snapshot is taken and the
+	// second table not yet read: truncate it then, and wait until the
+	// truncate has either committed or is waiting for a lock.
+	truncated := make(chan error, 1)
+	read := map[string]int{}
+	_, err = NewReader(pool, channels).Read(ctx, channel.Request{"a": nil, "b": nil}, func(rs Rows) error {
+		read[rs.Channel] += len(rs.Rows)
+		if rs.Channel != "a" {
+			return nil
+		}
+		go func() {
+			_, err := admin.Exec(ctx, "TRUNCATE "+second)
+			truncated <- err
+		}()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			select {
+			case err := <-truncated:
+				truncated <- err
+				return nil
+			default:
+			}
+			var waiting bool
+			if err := watch.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+				WHERE query = $1 AND wait_event_type = 'Lock')`, "TRUNCATE "+second).Scan(&waiting); err != nil {
+				return err
+			}
+			if waiting {
+				return nil
+			}
+		}
+		return errors.New("truncate neither committed nor waited within 5s")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-truncated; err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if read["a"] != 2 || read["b"] != 2 {
+		t.Errorf("read %v, want 2 rows of each table as of the snapshot", read)
+	}
+}

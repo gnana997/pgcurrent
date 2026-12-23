@@ -93,8 +93,7 @@ function renderChange(change) {
     li.append(el("p", "note", "Not sent because unchanged: " + change.unchanged.join(", ")));
   }
   if (change.op === "reset") {
-    // A truncate has a commit time; a reset that starts a reconnected
-    // stream does not.
+    // A truncate has a commit time; a reset that starts a stream does not.
     const note = change.commit_time === undefined
       ? "Reconnected: the rows that follow replace the channel's rows."
       : "The table was truncated: every row is gone.";
@@ -238,7 +237,12 @@ if (user !== null) {
 // The page's own query, such as ?channels=my_orders, chooses the channels.
 const source = new EventSource("events" + location.search);
 
-source.onopen = () => setStatus("connecting", "Loading rows");
+let opened = 0; // streams opened, counting reconnects
+
+source.onopen = () => {
+  opened++;
+  setStatus("connecting", "Loading rows");
+};
 
 source.onerror = () => {
   if (source.readyState === EventSource.CLOSED) {
@@ -296,7 +300,9 @@ function receive(message) {
   if (change === null) return;
   change.op = message.type;
   if (change.op === "reset" && change.commit_time === undefined) {
-    addToSnapshot(change); // a reconnected stream starts over
+    // Every stream starts with these; only after a reconnect is there
+    // anything to replace.
+    if (opened > 1) addToSnapshot(change);
     return;
   }
   const id = message.lastEventId;

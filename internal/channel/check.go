@@ -69,8 +69,8 @@ func Check(ctx context.Context, conn *pgx.Conn, publication string, s *Set) (*Se
 func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (map[string]publishedTable, error) {
 	// attnames lists the published columns: all of the table's columns, or
 	// those in the publication's column list. The primary key's columns
-	// come from its index, in key order. Column names and types are two
-	// arrays in the same order.
+	// come from its index, in key order. Column names, types and whether
+	// values may be stored out of line are arrays in the same order.
 	rows, err := conn.Query(ctx, `
 		SELECT pt.schemaname, pt.tablename, pt.attnames, c.relreplident::text,
 		       ARRAY(SELECT a.attname
@@ -84,6 +84,9 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 		             ORDER BY a.attnum),
 		       ARRAY(SELECT t.typname::text FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
 		             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+		             ORDER BY a.attnum),
+		       ARRAY(SELECT a.attstorage <> 'p' FROM pg_attribute a
+		             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 		             ORDER BY a.attnum)
 		FROM pg_publication_tables pt
 		JOIN pg_namespace ns ON ns.nspname = pt.schemaname
@@ -95,9 +98,10 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 	tables := make(map[string]publishedTable)
 	var schema, table, identity string
 	var published, pk, names, types []string
-	_, err = pgx.ForEachRow(rows, []any{&schema, &table, &published, &identity, &pk, &names, &types}, func() error {
-		if len(names) != len(types) {
-			return fmt.Errorf("table %s.%s: %d column names but %d types", schema, table, len(names), len(types))
+	var outOfLine []bool
+	_, err = pgx.ForEachRow(rows, []any{&schema, &table, &published, &identity, &pk, &names, &types, &outOfLine}, func() error {
+		if len(names) != len(types) || len(names) != len(outOfLine) {
+			return fmt.Errorf("table %s.%s: %d column names, %d types, %d storage modes", schema, table, len(names), len(types), len(outOfLine))
 		}
 		t := publishedTable{
 			columns: slices.Clone(published),
@@ -105,10 +109,14 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 				PK:              slices.Clone(pk),
 				ReplicaIdentity: replicaIdentities[identity],
 				Types:           make(map[string]string, len(names)),
+				OutOfLine:       make(map[string]bool),
 			},
 		}
 		for i, name := range names {
 			t.Types[name] = types[i]
+			if outOfLine[i] {
+				t.OutOfLine[name] = true
+			}
 		}
 		tables[schema+"."+table] = t
 		return nil

@@ -53,6 +53,7 @@ Other targets:
 | `make build`    | build `bin/pgcurrent`                         |
 | `make test`     | run unit tests with the race detector         |
 | `make test-integration` | also run integration tests against the development database (`PGCURRENT_TEST_DB`) |
+| `make handoff-test` | check, over 10,000 random histories of writes, held transactions, truncates and reconnects, that every client's rows match the database (`CHECKS=` to change; about 5 minutes) |
 | `make bench`    | run benchmarks; `BENCH=IndexMatch` picks some, `ARGS="-count 10"` repeats them for `benchstat` |
 | `make lint`     | run `go vet` and `golangci-lint`              |
 
@@ -168,6 +169,14 @@ column:
   `varchar` or `uuid`;
 - it is part of the primary key, or the table has `REPLICA IDENTITY FULL`.
 
+A row moved into a client's filter must also arrive whole. PostgreSQL
+leaves a large value stored out of line ([TOAST]) out of an update that
+did not change it, and only `REPLICA IDENTITY FULL` sends it with the old
+row. So, without `REPLICA IDENTITY FULL`, a filtered channel's columns
+outside the primary key must be of types that are never stored out of line,
+such as numbers, booleans, dates and timestamps; `text`, `jsonb`, `bytea`,
+`numeric` and arrays can be. pgcurrent checks this at startup too.
+
 With `REPLICA IDENTITY FULL`, a publication with a column list must list
 every column of the table, or PostgreSQL refuses updates and deletes on it.
 
@@ -231,11 +240,15 @@ order. Without `channels`, the client receives every channel its
 
 ### The first rows
 
-A stream starts with the channels' current rows, in `snapshot` events of up
-to 500 rows each, ordered by primary key. After the last one, a
-`snapshot-end` event for each channel says its rows are complete:
+A stream starts with a `reset` event for each channel, then the channels'
+current rows, in `snapshot` events of up to 500 rows each, ordered by
+primary key. After the last one, a `snapshot-end` event for each channel
+says its rows are complete:
 
 ```
+event: reset
+data: {"channel":"my_orders"}
+
 event: snapshot
 data: {"channel":"my_orders","rows":[{"pk":{"id":"1"},"row":{"id":"1","item":"Keyboard","status":"shipped"}},{"pk":{"id":"2"},"row":{"id":"2","item":"USB-C hub","status":"delivered"}}]}
 
@@ -249,6 +262,10 @@ values. Changes follow without a gap and without repeats: each change is
 either already in the rows or sent after them, never both. A client keeps
 a map from key to row: it adds the snapshot's rows, then applies each
 change.
+
+The resets matter to a client that reconnects: whatever it holds, even
+part of a snapshot, the new rows replace it. To a new client, they are
+harmless.
 
 ### Changes
 
@@ -274,7 +291,9 @@ Every change's data has:
 
 `row` holds only the channel's columns. For an update, PostgreSQL does not
 send a large (TOASTed) value that did not change, so `unchanged` names the
-columns missing from `row`: keep their previous values. Values follow the
+columns missing from `row`: keep their previous values. An `insert` always
+has every column, even when it is an update that moved the row into the
+client's filter. Values follow the
 [data types](#data-types) rules.
 
 The event ID is the transaction's commit LSN and the change's position in
@@ -321,9 +340,9 @@ A client that falls 64 transactions behind is disconnected, as is one that
 receives more than 4,096 transactions while its first rows are read. When
 pgcurrent stops, every stream ends. `EventSource` then reconnects by itself,
 sending the ID of the last event it received. pgcurrent cannot yet resume
-from there: it sends a `reset` event for each channel (without a
-`commit_time`), then a new snapshot, so the client ends up with the current
-rows either way.
+from there: the new stream starts over, with resets (without a
+`commit_time`, unlike a truncate's) and a new snapshot, so the client ends
+up with the current rows either way.
 
 ## Output
 
@@ -448,8 +467,11 @@ no output, but their WAL is still confirmed, so it does not accumulate on the
 server.
 
 A new client's first rows are read in a `REPEATABLE READ` transaction, on a
-pool of at most `-snapshot-conns` connections; clients beyond that wait
-their turn, so many connecting at once cannot overload the database.
+pool of at most `-snapshot-conns` connections, after locking the channels'
+tables in `ACCESS SHARE` mode, as any read does: `TRUNCATE` does not keep
+old rows for earlier snapshots, so it waits until the rows have been read;
+other writes do not wait. Clients beyond the pool's size wait their turn,
+so many connecting at once cannot overload the database.
 Meanwhile, the changes the client would receive are held. The snapshot's
 transaction IDs (`pg_current_snapshot()`) tell which of them the rows
 already contain: those are skipped, and the rest are sent after the rows.

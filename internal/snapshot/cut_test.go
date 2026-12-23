@@ -3,10 +3,10 @@ package snapshot
 import (
 	"context"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/gnana997/pgcurrent/internal/change"
 )
@@ -42,9 +42,14 @@ func TestContains(t *testing.T) {
 // recordingTx is a transaction that records the queries it runs, and
 // answers each with the next of its results.
 type recordingTx struct {
-	pgx.Tx  // nil: only QueryRow is used
+	pgx.Tx  // nil: only Exec and QueryRow are used
 	queries []string
 	results []string
+}
+
+func (tx *recordingTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	tx.queries = append(tx.queries, sql)
+	return pgconn.CommandTag{}, nil
 }
 
 func (tx *recordingTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
@@ -68,13 +73,17 @@ func TestTakeOrder(t *testing.T) {
 	t.Parallel()
 
 	tx := &recordingTx{results: []string{"2212:2214:2212", "0/5000"}}
-	c, err := take(t.Context(), tx)
+	c, err := lockAndTake(t.Context(), tx, []pgx.Identifier{{"public", "orders"}, {"app", "Notes"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tx.queries) != 2 || !strings.Contains(tx.queries[0], "pg_current_snapshot()") ||
-		!strings.Contains(tx.queries[1], "pg_current_wal_insert_lsn()") {
-		t.Errorf("queries %q, want the snapshot, then the WAL insert position", tx.queries)
+	want := []string{
+		`LOCK TABLE "public"."orders", "app"."Notes" IN ACCESS SHARE MODE`,
+		"SELECT pg_current_snapshot()::text",
+		"SELECT pg_current_wal_insert_lsn()::text",
+	}
+	if !slices.Equal(tx.queries, want) {
+		t.Errorf("queries %q, want the lock, then the snapshot, then the WAL insert position", tx.queries)
 	}
 	if c.Snapshot.String() != "2212:2214:2212" || c.LSN != 0x5000 || !slices.Equal(c.Snapshot.Xip, []uint64{2212}) {
 		t.Errorf("cut = %s at %s", c.Snapshot, c.LSN)

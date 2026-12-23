@@ -1,0 +1,704 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"os"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"pgregory.net/rapid"
+
+	"github.com/gnana997/pgcurrent/internal/channel"
+)
+
+// TestHandoffProperty checks, for random histories, that every client ends
+// up with exactly the rows it may see, and that no event ever repeats or
+// skips a change: while writers commit, hold transactions open across
+// snapshots and roll them back, move rows between users, change keys and
+// truncate, clients connect, and reconnect as browsers do.
+//
+// Each run of the property works on rows of its own run number, which
+// every channel filters by, so runs share one server. make handoff-test
+// runs it over many more histories than go test does.
+func TestHandoffProperty(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+	env := startHandoff(t, dsn)
+	rapid.Check(t, env.check)
+}
+
+var owners = []string{"alice", "bob", "carol"}
+
+// bigValue is a value large enough to be stored out of line (TOASTed), so
+// that updates that do not change it leave it out.
+const bigValue = "(SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 200))"
+
+// handoff is the server, and the table it serves, that the property runs
+// against.
+type handoff struct {
+	dsn, table, url string
+	writer          *pgx.Conn    // commits transactions at once
+	holders         [2]*pgx.Conn // hold transactions open
+	runs            atomic.Int64
+	ids             atomic.Int64
+	log             logBuffer // the server's log, for failure messages
+	steps           []string  // what the current run did, for failure messages
+}
+
+// logBuffer collects log lines.
+type logBuffer struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lines = append(b.lines, strings.TrimSuffix(string(p), "\n"))
+	return len(p), nil
+}
+
+// take returns the lines written since the last take, and forgets them.
+func (b *logBuffer) take() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	lines := b.lines
+	b.lines = nil
+	return lines
+}
+
+// step records what the run does.
+func (h *handoff) step(format string, args ...any) {
+	h.steps = append(h.steps, fmt.Sprintf(format, args...))
+}
+
+func startHandoff(t *testing.T, dsn string) *handoff {
+	ctx, cancel := context.WithCancel(t.Context())
+	h := &handoff{dsn: dsn, table: fmt.Sprintf("handoff_test_%d", time.Now().UnixNano())}
+	connect := func() *pgx.Conn {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close(context.Background()) })
+		return conn
+	}
+	h.writer = connect()
+	h.holders = [2]*pgx.Conn{connect(), connect()}
+
+	for _, stmt := range []string{
+		"CREATE TABLE " + h.table + " (run int, id int, owner text NOT NULL, val int8 NOT NULL, big text, PRIMARY KEY (run, id))",
+		"ALTER TABLE " + h.table + " REPLICA IDENTITY FULL",
+		"CREATE PUBLICATION " + h.table + " FOR TABLE " + h.table,
+	} {
+		if _, err := h.writer.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, stmt := range []string{"DROP PUBLICATION " + h.table, "DROP TABLE " + h.table} {
+			if _, err := h.writer.Exec(context.Background(), stmt); err != nil {
+				t.Errorf("%s: %v", stmt, err)
+			}
+		}
+	})
+
+	channels, err := channel.Parse(strings.NewReader(`
+channels:
+  mine:
+    table: ` + h.table + `
+    columns: [run, id, owner, val, big]
+    filter:
+      run: { claim: run }
+      owner: { claim: sub }
+  all:
+    table: ` + h.table + `
+    columns: [run, id, val]
+    filter:
+      run: { claim: run }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channels, err = checkChannels(ctx, dsn, h.table, channels); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.url = "http://" + ln.Addr().String() + "/events"
+	served := make(chan error, 1)
+	go func() {
+		logger := slog.New(slog.NewTextHandler(&h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		served <- serve(ctx, logger, ln, nil, options{
+			dbURL:        dsn,
+			publication:  h.table,
+			slot:         h.table,
+			channels:     channels,
+			authenticate: claimsFromHeaders,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-served; !errors.Is(err, context.Canceled) {
+			t.Errorf("serve: %v", err)
+		}
+	})
+
+	// Rows committed before the replication slot exists are never
+	// streamed: wait until a change arrives.
+	probe := h.connect(t, 0, "alice", []string{"all"})
+	defer probe.close()
+	for start := time.Now(); !probe.sawChange(); time.Sleep(100 * time.Millisecond) {
+		if _, err := h.writer.Exec(ctx, "INSERT INTO "+h.table+" VALUES (0, $1, 'alice', 0)", h.ids.Add(1)); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) > 15*time.Second {
+			t.Fatal("no change streamed within 15s")
+		}
+	}
+	return h
+}
+
+// claimsFromHeaders authenticates test clients by the claims they state.
+func claimsFromHeaders(r *http.Request) (channel.Claims, time.Time, error) {
+	run, err := strconv.Atoi(r.Header.Get("X-Test-Run"))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return channel.Claims{"sub": r.Header.Get("X-Test-Sub"), "run": run}, time.Time{}, nil
+}
+
+// held is a transaction held open, and the rows it has inserted, by ID,
+// with their owners.
+type held struct {
+	tx   pgx.Tx
+	rows map[int]string
+}
+
+// check runs one random history, then checks every client's rows.
+func (h *handoff) check(rt *rapid.T) {
+	ctx := context.Background()
+	run := int(h.runs.Add(1))
+	h.steps = nil
+	h.log.take()
+	rows := map[int]string{} // the run's committed rows: ID → owner
+	var clients []*client
+	var holds [2]*held
+	defer func() {
+		for _, c := range clients {
+			c.close()
+		}
+		for _, hd := range holds {
+			if hd != nil {
+				_ = hd.tx.Rollback(ctx)
+			}
+		}
+		if _, err := h.writer.Exec(ctx, "DELETE FROM "+h.table+" WHERE run = $1", run); err != nil {
+			rt.Errorf("delete the run's rows: %v", err)
+		}
+	}()
+
+	exec := func(q pgx.Tx, sql string, args ...any) {
+		if _, err := q.Exec(ctx, sql, args...); err != nil {
+			rt.Fatalf("%s: %v", sql, err)
+		}
+	}
+	insertSQL := func(big bool) string {
+		value := "NULL"
+		if big {
+			value = bigValue
+		}
+		return "INSERT INTO " + h.table + " VALUES ($1, $2, $3, $4, " + value + ")"
+	}
+	ids := func(m map[int]string) []int { return slices.Sorted(maps.Keys(m)) }
+	xid := func(q pgx.Tx) string {
+		var id string
+		if err := q.QueryRow(ctx, "SELECT txid_current()::text").Scan(&id); err != nil {
+			rt.Fatal(err)
+		}
+		return id
+	}
+
+	for range rapid.IntRange(0, 5).Draw(rt, "initial rows") {
+		id := int(h.ids.Add(1))
+		owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+		if _, err := h.writer.Exec(ctx, insertSQL(rapid.Bool().Draw(rt, "big")), run, id, owner, 1); err != nil {
+			rt.Fatal(err)
+		}
+		rows[id] = owner
+		h.step("insert %d for %s, committed", id, owner)
+	}
+
+	steps := rapid.IntRange(1, 30).Draw(rt, "steps")
+	for range steps {
+		switch rapid.IntRange(0, 10).Draw(rt, "action") {
+		case 0, 1: // a client connects
+			if len(clients) < 4 {
+				chans := rapid.SliceOfNDistinct(rapid.SampledFrom([]string{"mine", "all"}), 1, 2, rapid.ID[string]).Draw(rt, "channels")
+				clients = append(clients, h.connect(rt, run, rapid.SampledFrom(owners).Draw(rt, "sub"), chans))
+				h.step("client %d connects", len(clients)-1)
+			}
+		case 2: // a client's connection drops, and it reconnects
+			if len(clients) > 0 {
+				i := rapid.IntRange(0, len(clients)-1).Draw(rt, "client")
+				clients[i].reconnect(rt)
+				h.step("client %d reconnects", i)
+			}
+		case 3, 4, 5: // a transaction commits at once
+			tx, err := h.writer.Begin(ctx)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			// After a failure, the next run needs the connection back.
+			// Once committed, this does nothing.
+			defer func() { _ = tx.Rollback(ctx) }()
+			after := maps.Clone(rows)
+			for range rapid.IntRange(1, 3).Draw(rt, "changes") {
+				op := rapid.IntRange(0, 4).Draw(rt, "op")
+				if len(after) == 0 {
+					op = 0
+				}
+				switch op {
+				case 0: // with room for the increments below
+					id := int(h.ids.Add(1))
+					owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+					exec(tx, insertSQL(rapid.Bool().Draw(rt, "big")), run, id, owner, rapid.Int64Range(math.MinInt64, math.MaxInt64-100).Draw(rt, "val"))
+					after[id] = owner
+				case 1: // leaves big unchanged
+					id := rapid.SampledFrom(ids(after)).Draw(rt, "id")
+					exec(tx, "UPDATE "+h.table+" SET val = val + 1 WHERE run = $1 AND id = $2", run, id)
+				case 2: // moves the row to another user
+					id := rapid.SampledFrom(ids(after)).Draw(rt, "id")
+					owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+					exec(tx, "UPDATE "+h.table+" SET owner = $3 WHERE run = $1 AND id = $2", run, id, owner)
+					after[id] = owner
+				case 3: // changes the key
+					id := rapid.SampledFrom(ids(after)).Draw(rt, "id")
+					to := int(h.ids.Add(1))
+					exec(tx, "UPDATE "+h.table+" SET id = $3 WHERE run = $1 AND id = $2", run, id, to)
+					after[to] = after[id]
+					delete(after, id)
+				case 4:
+					id := rapid.SampledFrom(ids(after)).Draw(rt, "id")
+					exec(tx, "DELETE FROM "+h.table+" WHERE run = $1 AND id = $2", run, id)
+					delete(after, id)
+				}
+			}
+			h.step("transaction %s: %v", xid(tx), ids(after))
+			if err := tx.Commit(ctx); err != nil {
+				rt.Fatal(err)
+			}
+			h.step("committed")
+			rows = after
+		case 6, 7: // a transaction is held open, across what follows
+			w := rapid.IntRange(0, 1).Draw(rt, "holder")
+			if holds[w] == nil {
+				tx, err := h.holders[w].Begin(ctx)
+				if err != nil {
+					rt.Fatal(err)
+				}
+				holds[w] = &held{tx: tx, rows: map[int]string{}}
+				h.step("holder %d begins", w)
+			}
+			hd := holds[w]
+			// Only its own rows: rows others write would block them.
+			if len(hd.rows) > 0 && rapid.Bool().Draw(rt, "update own row") {
+				id := rapid.SampledFrom(ids(hd.rows)).Draw(rt, "id")
+				owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+				exec(hd.tx, "UPDATE "+h.table+" SET owner = $3, val = val + 1 WHERE run = $1 AND id = $2", run, id, owner)
+				hd.rows[id] = owner
+				h.step("holder %d (%s) updates %d", w, xid(hd.tx), id)
+			} else {
+				id := int(h.ids.Add(1))
+				owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+				exec(hd.tx, insertSQL(rapid.Bool().Draw(rt, "big")), run, id, owner, 1)
+				hd.rows[id] = owner
+				h.step("holder %d (%s) inserts %d", w, xid(hd.tx), id)
+			}
+		case 8: // a held transaction ends
+			w := rapid.IntRange(0, 1).Draw(rt, "holder")
+			if hd := holds[w]; hd != nil {
+				holds[w] = nil
+				if rapid.Bool().Draw(rt, "commit") {
+					if err := hd.tx.Commit(ctx); err != nil {
+						rt.Fatal(err)
+					}
+					maps.Copy(rows, hd.rows)
+					h.step("holder %d commits", w)
+				} else if err := hd.tx.Rollback(ctx); err != nil {
+					rt.Fatal(err)
+				} else {
+					h.step("holder %d rolls back", w)
+				}
+			}
+		case 9: // the table is truncated; it waits for no held transaction
+			if holds[0] == nil && holds[1] == nil && rapid.IntRange(0, 3).Draw(rt, "truncate") == 0 {
+				if _, err := h.writer.Exec(ctx, "TRUNCATE "+h.table); err != nil {
+					rt.Fatal(err)
+				}
+				rows = map[int]string{}
+				h.step("truncate")
+			}
+		case 10: // time passes
+			time.Sleep(time.Duration(rapid.IntRange(0, 20).Draw(rt, "ms")) * time.Millisecond)
+		}
+	}
+	for w, hd := range holds {
+		if hd != nil {
+			holds[w] = nil
+			if err := hd.tx.Commit(ctx); err != nil {
+				rt.Fatal(err)
+			}
+			maps.Copy(rows, hd.rows)
+			h.step("holder %d commits", w)
+		}
+	}
+
+	for i, c := range clients {
+		want := h.expected(rt, c)
+		if err := c.converge(want, 10*time.Second); err != nil {
+			var logs []string
+			for _, line := range h.log.take() {
+				if strings.Contains(line, "remote=") {
+					logs = append(logs, line)
+				}
+			}
+			rt.Fatalf("client %d (%s, %v): %v\n  steps:\n    %s\n  server:\n    %s", i, c.sub, c.channels, err,
+				strings.Join(h.steps, "\n    "), strings.Join(logs, "\n    "))
+		}
+	}
+}
+
+// expected returns the rows c may see now, as it keeps them.
+func (h *handoff) expected(rt *rapid.T, c *client) map[string]map[string]map[string]any {
+	want := map[string]map[string]map[string]any{}
+	for _, ch := range c.channels {
+		sql := "SELECT run, id, val::text, owner, big FROM " + h.table + " WHERE run = $1"
+		args := []any{c.run}
+		if ch == "mine" {
+			sql += " AND owner = $2"
+			args = append(args, c.sub)
+		}
+		rows, err := h.writer.Query(context.Background(), sql, args...)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		want[ch] = map[string]map[string]any{}
+		for rows.Next() {
+			var run, id int
+			var val, owner string
+			var big *string
+			if err := rows.Scan(&run, &id, &val, &owner, &big); err != nil {
+				rt.Fatal(err)
+			}
+			row := map[string]any{"run": strconv.Itoa(run), "id": strconv.Itoa(id), "val": val}
+			if ch == "mine" {
+				row["owner"] = owner
+				row["big"] = nil
+				if big != nil {
+					row["big"] = *big
+				}
+			}
+			want[ch][fmt.Sprintf(`{"id":%d,"run":%d}`, id, run)] = row
+		}
+		if err := rows.Err(); err != nil {
+			rt.Fatal(err)
+		}
+	}
+	return want
+}
+
+// client is a subscriber that keeps the rows of its channels as events
+// arrive, as a browser application would, and records every event that
+// does not fit them: one that repeats a change it has, or follows one it
+// never received.
+type client struct {
+	h        *handoff
+	sub      string
+	run      int
+	channels []string
+
+	mu         sync.Mutex
+	rows       map[string]map[string]map[string]any // by channel, then key
+	lastID     string                               // of the last event with one
+	changes    int                                  // events with an ID received
+	violations []string
+	history    []string // every event, for failure messages
+	cancel     context.CancelFunc
+	done       chan struct{}
+}
+
+type tb interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}
+
+func (h *handoff) connect(t tb, run int, sub string, channels []string) *client {
+	c := &client{h: h, sub: sub, run: run, channels: channels, rows: map[string]map[string]map[string]any{}}
+	c.open(t)
+	return c
+}
+
+// open opens a stream, sending the ID of the last event received, as
+// EventSource does when it reconnects.
+func (c *client) open(t tb) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.h.url+"?channels="+url.QueryEscape(strings.Join(c.channels, ",")), nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("X-Test-Sub", c.sub)
+	req.Header.Set("X-Test-Run", strconv.Itoa(c.run))
+	c.mu.Lock()
+	if c.lastID != "" {
+		req.Header.Set("Last-Event-ID", c.lastID)
+	}
+	c.mu.Unlock()
+	var local string
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { local = info.Conn.LocalAddr().String() },
+	}))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("GET: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("GET: %s", resp.Status)
+	}
+	c.cancel = cancel
+	c.done = make(chan struct{})
+	c.mu.Lock()
+	c.history = append(c.history, "connected from "+local+", Last-Event-ID "+req.Header.Get("Last-Event-ID"))
+	c.mu.Unlock()
+	go func() {
+		defer close(c.done)
+		defer func() { _ = resp.Body.Close() }()
+		c.read(bufio.NewReader(resp.Body))
+	}()
+}
+
+func (c *client) close() {
+	c.cancel()
+	<-c.done
+}
+
+// reconnect drops the connection and opens a new one.
+func (c *client) reconnect(t tb) {
+	t.Helper()
+	c.close()
+	c.open(t)
+}
+
+func (c *client) sawChange() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.changes > 0
+}
+
+// read applies the stream's events until it ends.
+func (c *client) read(r *bufio.Reader) {
+	var id, name string
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimSuffix(line, "\n")
+		switch {
+		case strings.HasPrefix(line, "id: "):
+			id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			name = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			c.apply(id, name, strings.TrimPrefix(line, "data: "))
+		case line == "":
+			id, name = "", ""
+		}
+	}
+}
+
+// event is the data of any event.
+type event struct {
+	Channel   string `json:"channel"`
+	PK        map[string]any
+	OldPK     map[string]any `json:"old_pk"`
+	Row       map[string]any
+	Unchanged []string
+	Rows      []struct{ PK, Row map[string]any }
+}
+
+func (c *client) apply(id, name, data string) {
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.UseNumber() // numbers compare as the text the server sent
+	var ev event
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := dec.Decode(&ev); err != nil {
+		c.violations = append(c.violations, fmt.Sprintf("%s event: %v", name, err))
+		return
+	}
+	if id != "" {
+		c.lastID = id
+		c.changes++
+	}
+	switch {
+	case name == "snapshot":
+		var keys []string
+		for _, r := range ev.Rows {
+			keys = append(keys, key(r.PK))
+		}
+		c.history = append(c.history, fmt.Sprintf("%s %s %v", name, ev.Channel, keys))
+	case ev.PK != nil:
+		c.history = append(c.history, fmt.Sprintf("%s %s %s %s old %s", id, name, ev.Channel, key(ev.PK), key(ev.OldPK)))
+	default:
+		c.history = append(c.history, fmt.Sprintf("%s %s %s", id, name, ev.Channel))
+	}
+	rows := c.rows[ev.Channel]
+	if rows == nil {
+		rows = map[string]map[string]any{}
+		c.rows[ev.Channel] = rows
+	}
+	fail := func(format string, args ...any) {
+		c.violations = append(c.violations, fmt.Sprintf("%s %s on %s: ", name, id, ev.Channel)+fmt.Sprintf(format, args...))
+	}
+	switch name {
+	case "reset":
+		clear(rows)
+	case "snapshot":
+		for _, r := range ev.Rows {
+			k := key(r.PK)
+			if _, ok := rows[k]; ok {
+				fail("row %s already present", k)
+			}
+			rows[k] = text(r.Row)
+		}
+	case "snapshot-end":
+	case "insert":
+		k := key(ev.PK)
+		if _, ok := rows[k]; ok {
+			fail("row %s already present", k)
+		}
+		if len(ev.Unchanged) > 0 {
+			fail("row %s inserted without columns %v", k, ev.Unchanged)
+		}
+		rows[k] = text(ev.Row)
+	case "update":
+		before := key(ev.PK)
+		if ev.OldPK != nil {
+			before = key(ev.OldPK)
+		}
+		old, ok := rows[before]
+		if !ok {
+			fail("row %s is not present", before)
+		}
+		delete(rows, before)
+		row := text(ev.Row)
+		for _, col := range ev.Unchanged {
+			row[col] = old[col]
+		}
+		if _, ok := rows[key(ev.PK)]; ok {
+			fail("row %s already present", key(ev.PK))
+		}
+		rows[key(ev.PK)] = row
+	case "delete":
+		k := key(ev.PK)
+		if _, ok := rows[k]; !ok {
+			fail("row %s is not present", k)
+		}
+		delete(rows, k)
+	default:
+		fail("unknown event")
+	}
+}
+
+// converge waits until c holds want, and reports any violation.
+func (c *client) converge(want map[string]map[string]map[string]any, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		c.mu.Lock()
+		violations := slices.Clone(c.violations)
+		got := map[string]map[string]map[string]any{}
+		for _, ch := range c.channels {
+			got[ch] = maps.Clone(c.rows[ch])
+			if got[ch] == nil {
+				got[ch] = map[string]map[string]any{}
+			}
+		}
+		c.mu.Unlock()
+		if len(violations) > 0 {
+			c.mu.Lock()
+			history := strings.Join(c.history, "\n    ")
+			c.mu.Unlock()
+			return fmt.Errorf("events that do not fit the rows received:\n  %s\n  events:\n    %s", strings.Join(violations, "\n  "), history)
+		}
+		if reflect.DeepEqual(got, want) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("rows after %v:\n  got  %v\n  want %v", timeout, short(got), short(want))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// key returns a primary key as text, the same for equal keys.
+func key(pk map[string]any) string {
+	data, _ := json.Marshal(pk) // map keys are sorted
+	return string(data)
+}
+
+// text returns row with numbers as their text.
+func text(row map[string]any) map[string]any {
+	out := make(map[string]any, len(row))
+	for k, v := range row {
+		if n, ok := v.(json.Number); ok {
+			v = n.String()
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// short returns rows for a message, with long values cut.
+func short(rows map[string]map[string]map[string]any) string {
+	var b strings.Builder
+	for _, ch := range slices.Sorted(maps.Keys(rows)) {
+		fmt.Fprintf(&b, "%s:", ch)
+		for _, k := range slices.Sorted(maps.Keys(rows[ch])) {
+			r := maps.Clone(rows[ch][k])
+			if s, ok := r["big"].(string); ok && len(s) > 8 {
+				r["big"] = s[:8] + "…"
+			}
+			fmt.Fprintf(&b, " %s=%v", k, r)
+		}
+		b.WriteString("; ")
+	}
+	return b.String()
+}
