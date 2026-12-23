@@ -18,16 +18,22 @@ import (
 	"github.com/gnana997/pgcurrent/internal/hub"
 )
 
-// writeTimeout bounds each write to a client. A client that stops reading
-// without disconnecting would otherwise block its handler forever, since a
-// blocked write never returns to notice that the hub dropped the client.
-const writeTimeout = 10 * time.Second
+// clientWriteTimeout bounds each write to a client. A client that stops
+// reading without disconnecting would otherwise block its handler forever,
+// since a blocked write never returns to notice that the hub dropped the
+// client.
+const clientWriteTimeout = 10 * time.Second
 
 // Handler returns an http.Handler that streams every transaction from h to
 // the client as one event, until the client disconnects, the client falls
 // too far behind, or h stops. Every heartbeat without a transaction, it
 // sends a comment so idle connections are not closed by proxies.
 func Handler(logger *slog.Logger, h *hub.Hub, heartbeat time.Duration) http.Handler {
+	return handler(logger, h, heartbeat, clientWriteTimeout)
+}
+
+// handler is Handler with a configurable write timeout.
+func handler(logger *slog.Logger, h *hub.Hub, heartbeat, writeTimeout time.Duration) http.Handler {
 	// http.HandlerFunc is a function type with a ServeHTTP method; this
 	// conversion turns the closure into an http.Handler.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,14 +77,14 @@ func Handler(logger *slog.Logger, h *hub.Hub, heartbeat time.Duration) http.Hand
 				if !ok {
 					return // dropped for falling behind, or the hub stopped
 				}
-				setWriteDeadline(rc)
+				setWriteDeadline(rc, writeTimeout)
 				if err = writeEvent(w, tx); err == nil {
 					// Any event keeps the connection busy; a ping is only
 					// needed after heartbeat without one.
 					ticker.Reset(heartbeat)
 				}
 			case <-ticker.C:
-				setWriteDeadline(rc)
+				setWriteDeadline(rc, writeTimeout)
 				_, err = io.WriteString(w, ": ping\n\n")
 			case <-r.Context().Done():
 				return // the client disconnected
@@ -86,6 +92,7 @@ func Handler(logger *slog.Logger, h *hub.Hub, heartbeat time.Duration) http.Hand
 			if err == nil {
 				err = rc.Flush()
 			}
+			clearWriteDeadline(rc)
 			if errors.Is(err, errEncode) {
 				log.Error("cannot send transaction", "err", err) // a bug, not the client
 				return
@@ -99,9 +106,17 @@ func Handler(logger *slog.Logger, h *hub.Hub, heartbeat time.Duration) http.Hand
 }
 
 // setWriteDeadline limits how long the next write and flush may block.
-// Writers that cannot set deadlines (e.g. in tests) stream without one.
-func setWriteDeadline(rc *http.ResponseController) {
-	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+// Writers that cannot set deadlines stream without one.
+func setWriteDeadline(rc *http.ResponseController, timeout time.Duration) {
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+}
+
+// clearWriteDeadline removes the deadline once a write is done. A deadline
+// left in place would end the stream while it waits for the next event: on
+// HTTP/2 it is a timer that resets the stream when it fires, even between
+// writes, and on HTTP/1.1 it fails the final write that ends the response.
+func clearWriteDeadline(rc *http.ResponseController) {
+	_ = rc.SetWriteDeadline(time.Time{})
 }
 
 // errEncode marks errors from encoding a transaction, as opposed to writing

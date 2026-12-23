@@ -51,11 +51,29 @@ pgcurrent [flags]
 | `-db`     | `$PGCURRENT_DB`, or the development database | PostgreSQL connection URL |
 | `-addr`   | `$PGCURRENT_ADDR`, or `127.0.0.1:8080` | address to serve HTTP on |
 | `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
+| `-tls-cert` | `$PGCURRENT_TLS_CERT` | PEM certificate file, with any intermediate certificates; serves HTTPS when set with `-tls-key` |
+| `-tls-key`  | `$PGCURRENT_TLS_KEY`  | PEM private key file for `-tls-cert` |
 | `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)) |
 | `-v`      | off | also log keepalives, status updates and client connections |
 
-The HTTP server has no authentication or TLS yet. It listens on localhost by
-default; put a reverse proxy in front of it before exposing it.
+The server has no authentication yet. It listens on localhost by default;
+put a reverse proxy in front of it before exposing it.
+
+### HTTPS
+
+With `-tls-cert` and `-tls-key`, pgcurrent serves HTTPS (TLS 1.2 and later)
+instead of HTTP, and offers HTTP/2. Browsers open at most six HTTP/1.1
+connections to a site, shared by all its tabs, and each event stream holds
+one open; over HTTP/2 a browser carries all its streams on a single
+connection. The certificate is read at startup, so restart pgcurrent after
+renewing it.
+
+```bash
+pgcurrent -addr :8443 -tls-cert fullchain.pem -tls-key privkey.pem
+```
+
+When a reverse proxy terminates TLS instead, run pgcurrent without these
+flags and have the proxy pass the stream through without buffering.
 
 ## Streaming events
 

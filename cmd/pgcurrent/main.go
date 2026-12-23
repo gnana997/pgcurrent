@@ -1,10 +1,12 @@
 // Command pgcurrent streams committed Postgres transactions to clients as
-// Server-Sent Events at GET /events. With -stdout, it also writes them to
-// standard output as newline-delimited JSON. Logs go to standard error.
+// Server-Sent Events at GET /events, over HTTP or, with -tls-cert and
+// -tls-key, HTTPS. With -stdout, it also writes them to standard output as
+// newline-delimited JSON. Logs go to standard error.
 package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -42,6 +44,10 @@ func main() {
 		"Postgres connection URL (replication=database is added automatically)")
 	flag.StringVar(&opts.addr, "addr", envOr("PGCURRENT_ADDR", "127.0.0.1:8080"),
 		"address to serve HTTP on; there is no authentication, so expose it with care")
+	flag.StringVar(&opts.tlsCert, "tls-cert", os.Getenv("PGCURRENT_TLS_CERT"),
+		"PEM certificate file (with any intermediates) to serve HTTPS; requires -tls-key")
+	flag.StringVar(&opts.tlsKey, "tls-key", os.Getenv("PGCURRENT_TLS_KEY"),
+		"PEM private key file for -tls-cert")
 	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the temporary replication slot")
 	stdout := flag.Bool("stdout", false, "also write each transaction to stdout as one line of JSON")
 	verbose := flag.Bool("v", false, "verbose: also log keepalives, status updates and client connections")
@@ -69,31 +75,59 @@ func main() {
 
 // options configures run.
 type options struct {
-	dbURL  string
-	addr   string
-	slot   string
-	stdout io.Writer // if not nil, each transaction is also written here as one line of JSON
+	dbURL   string
+	addr    string
+	slot    string
+	tlsCert string    // certificate file; HTTPS is served when set
+	tlsKey  string    // private key file for tlsCert
+	stdout  io.Writer // if not nil, each transaction is also written here as one line of JSON
 }
 
 // run listens on opts.addr and serves until ctx is cancelled or something
 // fails. It is separate from main so it can return errors.
 func run(ctx context.Context, logger *slog.Logger, opts options) error {
-	// Listening before anything else reports a busy port at once, before
-	// connecting to Postgres.
+	// Loading the certificate and listening before anything else reports
+	// a bad certificate or a busy port at once, before connecting to
+	// Postgres.
+	tlsConfig, err := loadTLS(opts.tlsCert, opts.tlsKey)
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	return serve(ctx, logger, ln, opts)
+	return serve(ctx, logger, ln, tlsConfig, opts)
+}
+
+// loadTLS returns the TLS configuration for serving HTTPS with the given
+// certificate and key files, or nil if neither is set. The files are read
+// once: a renewed certificate takes effect on restart.
+func loadTLS(certFile, keyFile string) (*tls.Config, error) {
+	switch {
+	case certFile == "" && keyFile == "":
+		return nil, nil
+	case certFile == "" || keyFile == "":
+		return nil, errors.New("-tls-cert and -tls-key must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS certificate: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
 }
 
 // serve streams transactions from Postgres to HTTP clients on ln until ctx
-// is cancelled, Postgres replication fails or the HTTP server fails.
+// is cancelled, Postgres replication fails or the HTTP server fails. It
+// serves HTTPS if tlsConfig is not nil.
 //
 // Shutdown follows the flow of data: Stream stops and closes txs, the hub's
 // input is closed, the hub closes every subscription, every SSE handler
 // returns, and the HTTP server, with no open streams left, shuts down.
-func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, opts options) error {
+func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig *tls.Config, opts options) error {
 	logger.Info("starting")
 
 	// Cancelling ctx stops Stream, which starts the shutdown above.
@@ -117,13 +151,25 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, opts optio
 		// No WriteTimeout: it limits the whole response, so it would end
 		// every stream after that long. The SSE handler limits each write
 		// instead.
-		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		ErrorLog:  slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		TLSConfig: tlsConfig,
+	}
+	scheme := "http"
+	if tlsConfig != nil {
+		scheme = "https"
 	}
 	serveErr := make(chan error, 1) // room for the result, so the goroutine can always finish
 	go func() {
-		serveErr <- srv.Serve(ln) // returns http.ErrServerClosed after Shutdown
+		// Both return http.ErrServerClosed after Shutdown. ServeTLS takes
+		// the certificate from srv.TLSConfig and also offers HTTP/2, which
+		// lets a browser open many streams over one connection.
+		if tlsConfig != nil {
+			serveErr <- srv.ServeTLS(ln, "", "")
+		} else {
+			serveErr <- srv.Serve(ln)
+		}
 	}()
-	logger.Info("serving events", "url", "http://"+ln.Addr().String()+"/events")
+	logger.Info("serving events", "url", scheme+"://"+ln.Addr().String()+"/events")
 
 	txs := make(chan *change.Transaction, 64)
 	streamErr := make(chan error, 1)

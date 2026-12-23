@@ -68,10 +68,23 @@ type fixture struct {
 	stopOnce sync.Once
 	addr     string // host:port of the server
 	url      string
+	client   *http.Client
 	handled  chan struct{} // closed when the first request's handler returns
 }
 
+// fixtureConfig configures newFixtureWith.
+type fixtureConfig struct {
+	heartbeat    time.Duration
+	writeTimeout time.Duration
+	http2        bool // serve over TLS with HTTP/2 instead of plain HTTP/1.1
+}
+
 func newFixture(t *testing.T, heartbeat time.Duration) *fixture {
+	t.Helper()
+	return newFixtureWith(t, fixtureConfig{heartbeat: heartbeat, writeTimeout: clientWriteTimeout})
+}
+
+func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 	t.Helper()
 
 	f := &fixture{
@@ -85,17 +98,24 @@ func newFixture(t *testing.T, heartbeat time.Duration) *fixture {
 		close(hubDone)
 	}()
 
-	handler := Handler(slog.New(slog.DiscardHandler), f.hub, heartbeat)
+	events := handler(slog.New(slog.DiscardHandler), f.hub, cfg.heartbeat, cfg.writeTimeout)
 	first := true
 	mux := http.NewServeMux()
 	mux.Handle("GET /events", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handler.ServeHTTP(w, r)
+		events.ServeHTTP(w, r)
 		if first { // the tests make one streaming request each
 			first = false
 			close(f.handled)
 		}
 	}))
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewUnstartedServer(mux)
+	if cfg.http2 {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
+	f.client = srv.Client() // trusts the server's certificate when TLS is on
 	f.addr = srv.Listener.Addr().String()
 	f.url = srv.URL + "/events"
 
@@ -149,7 +169,7 @@ func (f *fixture) open(t *testing.T) *stream {
 	}
 	got := make(chan result, 1)
 	go func() {
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := f.client.Do(req)
 		got <- result{resp, err}
 	}()
 	var resp *http.Response
@@ -252,6 +272,38 @@ func TestHandlerStreamsTransactions(t *testing.T) {
 		}
 		if got := s.next(t); got != "" {
 			t.Fatalf("line = %q, want the blank line that ends the event", got)
+		}
+	}
+}
+
+// TestHandlerOverHTTP2 checks that a stream outlives its write deadlines.
+// On HTTP/2 a deadline is a timer that resets the stream when it fires, so
+// one left in place after a write would end the stream before the next.
+func TestHandlerOverHTTP2(t *testing.T) {
+	t.Parallel()
+
+	f := newFixtureWith(t, fixtureConfig{
+		heartbeat:    50 * time.Millisecond,
+		writeTimeout: 20 * time.Millisecond, // expires long before the next write
+		http2:        true,
+	})
+	s := f.open(t)
+	if s.resp.ProtoMajor != 2 {
+		t.Fatalf("protocol = %s, want HTTP/2", s.resp.Proto)
+	}
+
+	for range 4 {
+		if got := s.next(t); got != ": ping" {
+			t.Fatalf("line = %q, want %q", got, ": ping")
+		}
+		if got := s.next(t); got != "" {
+			t.Fatalf("line = %q, want a blank line after the ping", got)
+		}
+	}
+	f.send(t, &change.Transaction{XID: 1, LSN: "0/100"})
+	for line := s.next(t); line != "id: 0/100"; line = s.next(t) {
+		if line != ": ping" && line != "" {
+			t.Fatalf("line = %q, want pings until the event", line)
 		}
 	}
 }
