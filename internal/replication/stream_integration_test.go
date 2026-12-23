@@ -71,11 +71,8 @@ func TestStreamIntegration(t *testing.T) {
 		}
 	})
 
-	// The transaction arrives as BEGIN, (RELATION), INSERT, COMMIT; the
-	// INSERT is logged as a change event.
-	logs.waitFor(t, "BEGIN", 10*time.Second)
-	logs.waitFor(t, "change event", 5*time.Second)
-	logs.waitFor(t, "COMMIT", 5*time.Second)
+	// The insert's transaction is logged once its COMMIT has arrived.
+	logs.waitFor(t, "transaction", 10*time.Second)
 
 	// With a 1s interval, a status update must follow shortly.
 	logs.waitFor(t, "sent status update", 5*time.Second)

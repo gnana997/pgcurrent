@@ -1,6 +1,8 @@
 // Package change defines the row change events that pgcurrent emits.
 package change
 
+import "time"
+
 // Op is the kind of change an Event describes.
 type Op string
 
@@ -31,4 +33,13 @@ type Event struct {
 	New       map[string]any `json:"new,omitempty"`
 	Old       map[string]any `json:"old,omitempty"`
 	Unchanged []string       `json:"unchanged,omitempty"`
+}
+
+// Transaction is the changes of one committed transaction, in the order they
+// were made.
+type Transaction struct {
+	XID        uint32    `json:"xid"`
+	LSN        string    `json:"lsn"` // commit position, e.g. "0/1A2B3C8"
+	CommitTime time.Time `json:"commit_time"`
+	Events     []Event   `json:"events"`
 }

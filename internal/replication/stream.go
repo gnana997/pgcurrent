@@ -145,7 +145,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	// clientXLogPos is the position up to which all WAL has been received.
 	clientXLogPos := startLSN
 	nextStatusDeadline := time.Now().Add(interval)
-	dec := newDecoder()
+	asm := &assembler{dec: newDecoder()}
 
 	for {
 		if !time.Now().Before(nextStatusDeadline) {
@@ -197,7 +197,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				if err != nil {
 					return fmt.Errorf("parse xlogdata: %w", err)
 				}
-				if err := logMessage(logger, dec, xld.WALData); err != nil {
+				if err := logMessage(logger, asm, xld.WALData); err != nil {
 					return err
 				}
 				clientXLogPos = xld.WALStart + pglogrepl.LSN(len(xld.WALData))
@@ -212,9 +212,10 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	}
 }
 
-// logMessage decodes a single pgoutput message and logs its main fields.
-// Relation messages are stored in dec; row data of changes is decoded with it.
-func logMessage(logger *slog.Logger, dec *decoder, walData []byte) error {
+// logMessage parses one pgoutput message, feeds it to asm and logs each
+// completed transaction. Transaction boundaries and table definitions are
+// logged at debug level.
+func logMessage(logger *slog.Logger, asm *assembler, walData []byte) error {
 	m, err := pglogrepl.Parse(walData)
 	if err != nil {
 		return fmt.Errorf("parse pgoutput message: %w", err)
@@ -222,32 +223,28 @@ func logMessage(logger *slog.Logger, dec *decoder, walData []byte) error {
 
 	switch m := m.(type) {
 	case *pglogrepl.BeginMessage:
-		logger.Info("BEGIN", "xid", m.Xid, "finalLSN", m.FinalLSN, "commitTime", m.CommitTime)
-
-	case *pglogrepl.RelationMessage:
-		dec.relations.put(m)
-		cols := make([]string, len(m.Columns))
-		for i, c := range m.Columns {
-			cols[i] = c.Name
-		}
-		logger.Info("RELATION", "id", m.RelationID, "table", tableName(m),
-			"columns", cols, "replicaIdentity", string(m.ReplicaIdentity))
+		logger.Debug("begin", "xid", m.Xid, "lsn", m.FinalLSN.String(),
+			"commitTime", m.CommitTime.UTC())
 	case *pglogrepl.CommitMessage:
-		logger.Info("COMMIT", "commitLSN", m.CommitLSN, "endLSN", m.TransactionEndLSN)
+		logger.Debug("commit", "lsn", m.CommitLSN.String(),
+			"endLSN", m.TransactionEndLSN.String())
+	case *pglogrepl.RelationMessage:
+		logger.Debug("relation", "table", tableName(m),
+			"replicaIdentity", string(m.ReplicaIdentity))
 	}
 
-	events, err := dec.events(m)
+	tx, err := asm.add(m)
 	if err != nil {
-		return fmt.Errorf("decode events: %w", err)
+		return err
 	}
-	for _, e := range events {
-		b, err := json.Marshal(e)
-		if err != nil {
-			return fmt.Errorf("encode event: %w", err)
-		}
-		logger.Info("change event", "data", string(b))
+	if tx == nil {
+		return nil // still inside a transaction, or it was empty
 	}
-
+	b, err := json.Marshal(tx)
+	if err != nil {
+		return fmt.Errorf("encode transaction: %w", err)
+	}
+	logger.Info("transaction", "data", string(b))
 	return nil
 }
 
