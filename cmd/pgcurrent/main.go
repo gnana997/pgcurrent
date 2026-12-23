@@ -43,10 +43,10 @@ const (
 	// subscriberBuffer is how many transactions a client may fall behind
 	// before it is disconnected. Its browser then reconnects.
 	subscriberBuffer = 64
-	// retainTransactions and retainFor bound the latest transactions kept
-	// for clients that reconnect.
-	retainTransactions = 10000
-	retainFor          = 5 * time.Minute
+	// defaultResumeTransactions and defaultResumeWindow are the defaults
+	// for -resume-transactions and -resume-window.
+	defaultResumeTransactions = 10000
+	defaultResumeWindow       = 5 * time.Minute
 	// heartbeat is how long a stream may stay silent before a comment is
 	// sent; proxies often close connections idle for 60 seconds.
 	heartbeat = 15 * time.Second
@@ -71,12 +71,20 @@ func main() {
 	flag.StringVar(&opts.publication, "publication", "pgcurrent", "publication selecting the tables to stream")
 	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the temporary replication slot")
 	flag.IntVar(&opts.snapshotConns, "snapshot-conns", defaultSnapshotConns, "most database connections reading new clients' first rows at once")
+	flag.IntVar(&opts.resumeTransactions, "resume-transactions", defaultResumeTransactions,
+		"most recent transactions kept for clients that reconnect, which then receive only what they missed; 0 to make them start over")
+	flag.DurationVar(&opts.resumeWindow, "resume-window", defaultResumeWindow,
+		"longest a transaction is kept for clients that reconnect; 0 for no limit")
 	flag.BoolVar(&opts.demo, "demo", true, "serve a page at / that shows the stream live; -demo=false to turn it off")
 	stdout := flag.Bool("stdout", false, "also write each transaction to stdout as one line of JSON")
 	verbose := flag.Bool("v", false, "verbose: also log keepalives, status updates and client connections")
 	flag.Parse()
 	if opts.snapshotConns < 1 || opts.snapshotConns > math.MaxInt32 {
 		fmt.Fprintln(os.Stderr, "-snapshot-conns must be at least 1")
+		os.Exit(2)
+	}
+	if opts.resumeTransactions < 0 || opts.resumeWindow < 0 {
+		fmt.Fprintln(os.Stderr, "-resume-transactions and -resume-window cannot be negative")
 		os.Exit(2)
 	}
 
@@ -111,11 +119,16 @@ type options struct {
 	// clients beyond that wait their turn, so many connecting together
 	// cannot overload the database. Zero means defaultSnapshotConns.
 	snapshotConns int
-	tlsCert       string              // certificate file; HTTPS is served when set
-	tlsKey        string              // private key file for tlsCert
-	demo          bool                // serve the demo page at /
-	stdout        io.Writer           // if not nil, each transaction is also written here as one line of JSON
-	getenv        func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
+	// resumeTransactions and resumeWindow bound the latest transactions
+	// kept for clients that reconnect, which then receive only those they
+	// missed. Zero transactions keeps none: clients start over.
+	resumeTransactions int
+	resumeWindow       time.Duration
+	tlsCert            string              // certificate file; HTTPS is served when set
+	tlsKey             string              // private key file for tlsCert
+	demo               bool                // serve the demo page at /
+	stdout             io.Writer           // if not nil, each transaction is also written here as one line of JSON
+	getenv             func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
 
 	// Set by run from the configuration.
 	channels     *channel.Set      // the channels clients can subscribe to, with their tables' keys
@@ -227,8 +240,8 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 
 	h := hub.New(channel.NewIndex(opts.channels), hub.Config{
 		Buffer:    subscriberBuffer,
-		Retain:    retainTransactions,
-		RetainFor: retainFor,
+		Retain:    opts.resumeTransactions,
+		RetainFor: opts.resumeWindow,
 	})
 	hubIn := make(chan *channel.Batch)
 	hubDone := make(chan struct{})

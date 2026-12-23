@@ -40,7 +40,7 @@ test-integration: db-up  ## all tests, including those that need the dev databas
 CHECKS ?= 10000
 
 handoff-test: db-up  ## the snapshot handoff property test, over CHECKS random histories
-	PGCURRENT_TEST_DB='$(TEST_DB)' go test -count=1 -timeout 60m -run '^TestHandoffProperty$$' ./cmd/pgcurrent -rapid.checks=$(CHECKS)
+	PGCURRENT_TEST_DB='$(TEST_DB)' go test -v -count=1 -timeout 60m -run '^TestHandoffProperty$$' ./cmd/pgcurrent -rapid.checks=$(CHECKS)
 
 BENCH ?= .
 

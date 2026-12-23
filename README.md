@@ -76,6 +76,8 @@ pgcurrent -config pgcurrent.yaml [flags]
 | `-addr`   | `$PGCURRENT_ADDR`, or `127.0.0.1:8080` | address to serve HTTP on |
 | `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
 | `-snapshot-conns` | `4` | most database connections reading new clients' [first rows](#the-first-rows) at once |
+| `-resume-transactions` | `10000` | most recent transactions kept for clients that [reconnect](#reconnecting); `0` makes every reconnecting client start over |
+| `-resume-window` | `5m` | longest a transaction is kept for clients that reconnect; `0` for no limit |
 | `-tls-cert` | `$PGCURRENT_TLS_CERT` | PEM certificate file, with any intermediate certificates; serves HTTPS when set with `-tls-key` |
 | `-tls-key`  | `$PGCURRENT_TLS_KEY`  | PEM private key file for `-tls-cert` |
 | `-demo`   | on  | serve a page at `/` that shows the stream live; `-demo=false` turns it off |
@@ -246,6 +248,7 @@ primary key. After the last one, a `snapshot-end` event for each channel
 says its rows are complete:
 
 ```
+id:
 event: reset
 data: {"channel":"my_orders"}
 
@@ -265,14 +268,16 @@ change.
 
 The resets matter to a client that reconnects: whatever it holds, even
 part of a snapshot, the new rows replace it. To a new client, they are
-harmless.
+harmless. Their empty `id:` clears the client's last event ID, so that it
+cannot [resume](#reconnecting) from an earlier stream's ID while it holds
+only part of these rows.
 
 ### Changes
 
 Each change is one event, named after what happened:
 
 ```
-id: 0/1D79C18:0
+id: 0/1D79C18:0.9472a584faa0b692
 event: update
 data: {"channel":"order_status","pk":{"id":"7"},"old_pk":{"id":"6"},"row":{"id":"7","status":"paid","updated_at":"2026-12-23T15:49:47.113051Z"},"commit_time":"2026-12-23T15:49:47.117139Z"}
 
@@ -296,11 +301,10 @@ has every column, even when it is an update that moved the row into the
 client's filter. Values follow the
 [data types](#data-types) rules.
 
-The event ID is the transaction's commit LSN and the change's position in
-the transaction, counted across all of its changes, so it is the same for
-every channel and client. A transaction's events are sent together, in
-order; a change on a table with several requested channels is sent once
-for each. In a browser:
+The event ID marks the client's place in the stream, for
+[reconnecting](#reconnecting): treat it as opaque. A transaction's events
+are sent together, in order; a change on a table with several requested
+channels is sent once for each. In a browser:
 
 ```js
 const events = new EventSource("http://127.0.0.1:8080/events?channels=order_status");
@@ -338,11 +342,34 @@ proxies keep the connection open; `EventSource` ignores comments.
 
 A client that falls 64 transactions behind is disconnected, as is one that
 receives more than 4,096 transactions while its first rows are read. When
-pgcurrent stops, every stream ends. `EventSource` then reconnects by itself,
-sending the ID of the last event it received. pgcurrent cannot yet resume
-from there: the new stream starts over, with resets (without a
-`commit_time`, unlike a truncate's) and a new snapshot, so the client ends
-up with the current rows either way.
+pgcurrent stops, every stream ends.
+
+### Reconnecting
+
+When a stream ends, `EventSource` reconnects by itself, sending the ID of
+the last event it received in a `Last-Event-ID` header. If pgcurrent still
+has every transaction since, the client resumes: the new stream has no
+resets and no snapshot, only the changes the client missed, then the live
+ones. Otherwise it starts over, with resets (without a `commit_time`,
+unlike a truncate's) and a new snapshot. Either way the client ends up with
+the current rows, without a change missed or applied twice.
+
+pgcurrent keeps the latest `-resume-transactions` transactions, for at most
+`-resume-window`. A client can resume only with the same channels and
+filter values as before; a new token whose claims allow other values
+starts over.
+
+Events carry an ID only once the client's rows are exactly those of a place
+in the stream. Changes sent while a snapshot is being caught up with have
+none, and a client that reconnects then starts over. When a client receives
+no change for a while, an event with only an ID moves its place forward:
+
+```
+id: 0/1D7A2F0.9472a584faa0b692
+
+```
+
+`EventSource` takes the ID without dispatching an event.
 
 ## Output
 
@@ -477,6 +504,12 @@ transaction IDs (`pg_current_snapshot()`) tell which of them the rows
 already contain: those are skipped, and the rest are sent after the rows.
 The WAL insert position, read after the snapshot is taken, bounds where
 that check is needed, so it stays exact however long the client stays.
+
+Clients that reconnect are served from the latest transactions, kept in
+memory as they are streamed. Since PostgreSQL can stream a transaction
+before new snapshots see it, a client that starts over also checks the kept
+transactions against its snapshot, and receives those the snapshot does
+not contain.
 
 PostgreSQL formats column values according to the session's settings.
 pgcurrent sets `DateStyle`, `IntervalStyle`, `TimeZone` and

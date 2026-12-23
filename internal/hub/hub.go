@@ -126,6 +126,19 @@ func (h *Hub[T, W]) SubscribeAfter(want W, after uint64) (s *Subscription[T], mi
 	return s, h.ring.after(after), h.started && h.start <= after && after <= h.head
 }
 
+// Position returns the position of the latest value the hub received, if
+// s has taken every value sent to it: s then has every value for it at or
+// before that position. It returns false if the hub has received none, if
+// values wait on s's channel, or if s was dropped.
+func (h *Hub[T, W]) Position(s *Subscription[T]) (uint64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.subs[s.id]; !ok || len(s.c) > 0 || !h.started {
+		return 0, false
+	}
+	return h.head, true
+}
+
 // subscribe is Subscribe. h.mu must be held.
 func (h *Hub[T, W]) subscribe(want W) *Subscription[T] {
 	h.nextID++

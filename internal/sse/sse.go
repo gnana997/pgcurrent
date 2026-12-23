@@ -3,12 +3,14 @@
 // A client chooses channels, and values for their filters, with query
 // parameters. It first receives a reset event for each channel, then the
 // rows it may see, as snapshot events, then a snapshot-end event for each
-// channel, then every later change. Each
-// change is one event, named after what happened (insert, update, delete or
-// reset), with JSON data and an ID giving its position: the transaction's
-// commit LSN and the change's index in it, as in "0/1A2B3C8:2". A
+// channel, then every later change. Each change is one event, named after
+// what happened (insert, update, delete or reset), with JSON data. A
 // transaction's events are sent together. Browsers receive them with
 // EventSource, which reconnects by itself when a stream ends.
+//
+// Event IDs give the client's position in the stream (see position). A
+// client that reconnects with one resumes from there, if the hub has kept
+// every transaction since; otherwise it starts over.
 package sse
 
 import (
@@ -59,13 +61,15 @@ type Authenticator func(r *http.Request) (claims channel.Claims, expires time.Ti
 // claims. Every heartbeat without an event, it sends a comment so idle
 // connections are not closed by proxies.
 //
-// The stream starts with a reset event for each channel and the rows
-// snapshots reads, then sends exactly the changes those rows do not already
-// contain. The resets are for a client that reconnects: the rows replace
-// whatever it holds, however much of an earlier stream it received, and
-// snapshot events carry no ID to tell. With a nil snapshots, the stream
-// starts with the next change, after resets only for a client that
-// reconnects with the ID of an event it received.
+// A client that reconnects with the ID of an event it received resumes
+// from there, if h kept every transaction since. Otherwise, the stream
+// starts with a reset event for each channel and the rows snapshots reads,
+// then sends exactly the changes those rows do not already contain. The
+// resets are for a client that reconnects: the rows replace whatever it
+// holds, however much of an earlier stream it received, and clear its
+// event ID, which it receives again once its rows are those of a position
+// in the stream. With a nil snapshots, the stream starts with the next
+// change, after resets only for a client that reconnects with an ID.
 func Handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
 	authenticate Authenticator, snapshots Snapshotter, heartbeat time.Duration) http.Handler {
 	return handler(logger, h, channels, authenticate, snapshots, heartbeat,
@@ -107,12 +111,16 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			return
 		}
 
-		// Subscribe before the snapshot is read: every transaction the
-		// snapshot misses is then delivered, or held until it has been read.
-		sub := h.Subscribe(req)
+		// A client that reconnects sends the ID of the last event it
+		// received. If the hub still has every transaction since, the
+		// client resumes from there; otherwise it starts over.
+		fingerprint := req.Fingerprint()
+		from, resuming := parseEventID(r.Header.Get("Last-Event-ID"), fingerprint)
+
+		sub, missed := subscribe(h, req, from, &resuming, snapshots != nil)
 		defer h.Unsubscribe(sub)
 
-		log.Debug("client connected", "clients", h.Len(), "channels", len(req))
+		log.Debug("client connected", "clients", h.Len(), "channels", len(req), "resumed", resuming)
 		defer log.Debug("client disconnected")
 
 		// rc reaches features of the underlying connection that the
@@ -173,11 +181,6 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		}
 
 		names := slices.Sorted(maps.Keys(req))
-		if (snapshots != nil || r.Header.Get("Last-Event-ID") != "") &&
-			!send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names) }) {
-			return
-		}
-
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel() // stops the snapshot, if it is still being read
 
@@ -186,9 +189,23 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			read    <-chan snapshotResult // its cut, once it has been read
 			pending []*channel.Batch      // the transactions received meanwhile
 			cut     *snapshot.Cut         // while transactions may be in it
+
+			// ids reports whether events carry IDs: whether the client's
+			// rows are those of a position in the stream, with every change
+			// at or before it and none after. That is not so from the start
+			// of a snapshot until the client is past its cut. last is the
+			// latest position whose changes the client has all received.
+			ids  = true
+			last = from.after()
 		)
-		if snapshots != nil {
-			rows, read = startSnapshot(ctx, snapshots, req)
+		// write writes batch's changes after index (-1 for all), with IDs
+		// if the client can resume from them.
+		write := func(w io.Writer, batch *channel.Batch, index int) error {
+			if !ids {
+				return writeEvents(w, batch, index, "")
+			}
+			last = max(last, batch.Position())
+			return writeEvents(w, batch, index, fingerprint)
 		}
 		// deliver reports whether batch is a change the snapshot's rows do
 		// not contain. Transactions arrive in commit order, so once one is
@@ -198,10 +215,88 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 				return true
 			}
 			if batch.LSN >= cut.LSN {
-				cut = nil
+				cut, ids = nil, true
 				return true
 			}
 			return !cut.Contains(batch.XID, batch.LSN)
+		}
+		// handle passes on a transaction from the hub.
+		handle := func(batch *channel.Batch) bool {
+			switch {
+			case read != nil: // the snapshot is still being read
+				if len(pending) == limit.backlog {
+					log.Warn("client fell behind while its snapshot was read", "transactions", len(pending))
+					return false
+				}
+				pending = append(pending, batch)
+				return true
+			case deliver(batch):
+				// All of a transaction's events, then one flush.
+				return send(func(w io.Writer) error { return write(w, batch, -1) })
+			default:
+				return true // already in the snapshot's rows
+			}
+		}
+		// progress gives the client the ID of the hub's position, once its
+		// rows are those of it, so that it can resume from there even if it
+		// receives no change for a while.
+		progress := func() bool {
+			if read != nil {
+				return true
+			}
+			// Not while transactions wait: the client would not have them.
+			pos, ok := h.Position(sub)
+			if !ok {
+				return true
+			}
+			if cut != nil && pos+1 >= uint64(cut.LSN) {
+				cut, ids = nil, true // every transaction before the cut is done
+			}
+			if !ids || pos <= last {
+				return true
+			}
+			last = pos
+			return send(func(w io.Writer) error { return writeID(w, change.LSN(pos), fingerprint) })
+		}
+
+		switch {
+		case resuming:
+			for _, b := range missed {
+				// Of the transaction the client was in, what it did not get:
+				// the client receives it as m again, so the numbers match.
+				index := -1
+				if from.partial && b.LSN == from.lsn {
+					index = from.index
+				}
+				m := channels.Match(b, req)
+				if m == nil {
+					last = max(last, b.Position())
+					continue
+				}
+				if !send(func(w io.Writer) error { return write(w, m, index) }) {
+					return
+				}
+			}
+			missed = nil
+		case snapshots != nil:
+			// A client that reconnects may hold rows from an earlier stream,
+			// even part of a snapshot; the resets clear its ID, so that it
+			// cannot resume from one until it is past this snapshot's cut.
+			ids = false
+			if !send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names, true) }) {
+				return
+			}
+			rows, read = startSnapshot(ctx, snapshots, req)
+		default:
+			if r.Header.Get("Last-Event-ID") != "" &&
+				!send(func(w io.Writer) error { return writeChannelEvents(w, "reset", names, true) }) {
+				return
+			}
+		}
+		// A client that resumed, or starts with the next change, can
+		// resume from the hub's position at once.
+		if !progress() {
+			return
 		}
 
 		for {
@@ -219,44 +314,43 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 					return
 				}
 				cut = &res.cut
-				held := pending
-				log.Debug("snapshot read", "snapshot", cut.Snapshot.String(), "lsn", cut.LSN.String(), "held", len(held))
-				pending = nil
+				// First the transactions the hub had kept, then those
+				// received while the snapshot was read.
+				kept, held := missed, pending
+				missed, pending = nil, nil
+				log.Debug("snapshot read", "snapshot", cut.Snapshot.String(), "lsn", cut.LSN.String(),
+					"kept", len(kept), "held", len(held))
 				ok = send(func(w io.Writer) error {
-					if err := writeChannelEvents(w, "snapshot-end", names); err != nil {
+					if err := writeChannelEvents(w, "snapshot-end", names, false); err != nil {
 						return err
+					}
+					for _, b := range kept {
+						if deliver(b) {
+							if m := channels.Match(b, req); m != nil {
+								if err := write(w, m, -1); err != nil {
+									return err
+								}
+							}
+						}
 					}
 					for _, batch := range held {
 						if deliver(batch) {
-							if err := writeEvents(w, batch); err != nil {
+							if err := write(w, batch, -1); err != nil {
 								return err
 							}
 						}
 					}
 					return nil
-				})
+				}) && progress()
 
 			case batch, open := <-sub.C():
 				if !open {
 					return // dropped for falling behind, or the hub stopped
 				}
-				switch {
-				case read != nil: // the snapshot is still being read
-					if len(pending) == limit.backlog {
-						log.Warn("client fell behind while its snapshot was read", "transactions", len(pending))
-						return
-					}
-					pending = append(pending, batch)
-					ok = true
-				case deliver(batch):
-					// All of a transaction's events, then one flush.
-					ok = send(func(w io.Writer) error { return writeEvents(w, batch) })
-				default:
-					ok = true // already in the snapshot's rows
-				}
+				ok = handle(batch)
 
 			case <-ticker.C:
-				ok = send(func(w io.Writer) error {
+				ok = progress() && send(func(w io.Writer) error {
 					_, err := io.WriteString(w, ": ping\n\n")
 					return err
 				})
@@ -271,6 +365,32 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			}
 		}
 	})
+}
+
+// subscribe subscribes to h for req. A client resuming from a position
+// receives the transactions it missed since then, if h kept them all;
+// otherwise *resuming is set to false, and it starts over. One that
+// starts over with a snapshot receives every transaction h kept, since some
+// may not be in the snapshot: Postgres can stream a transaction before
+// snapshots see it.
+func subscribe(h *hub.Hub[*channel.Batch, channel.Request], req channel.Request, from position,
+	resuming *bool, snapshot bool) (*hub.Subscription[*channel.Batch], []*channel.Batch) {
+	if *resuming {
+		sub, missed, covered := h.SubscribeAfter(req, from.after())
+		if covered {
+			return sub, missed
+		}
+		h.Unsubscribe(sub)
+		*resuming = false
+	}
+	if snapshot {
+		// Subscribe before the snapshot is read: every transaction the
+		// snapshot misses is then among those kept, or delivered, or held
+		// until it has been read.
+		sub, missed, _ := h.SubscribeAfter(req, 0)
+		return sub, missed
+	}
+	return h.Subscribe(req), nil
 }
 
 // snapshotResult is the outcome of reading a snapshot.
@@ -337,13 +457,20 @@ type eventData struct {
 // to the client.
 var errEncode = errors.New("encode change")
 
-// writeEvents writes batch's changes as one SSE event each. They are
+// writeEvents writes batch's changes after number index (-1 for all) as
+// one SSE event each, with IDs for fingerprint, or none if it is empty.
+// batch is as the client receives it: a change's number is its place in
+// it, so that no two of the client's events share an ID, not even those
+// for one row on two channels. They are
 // encoded first and written at once, so a change that cannot be encoded
 // leaves nothing half-written. JSON encoding never produces a raw newline,
 // which would end the data line early.
-func writeEvents(w io.Writer, batch *channel.Batch) error {
+func writeEvents(w io.Writer, batch *channel.Batch, index int, fingerprint string) error {
 	var buf bytes.Buffer
-	for _, c := range batch.Changes {
+	for i, c := range batch.Changes {
+		if i <= index {
+			continue
+		}
 		name, ok := eventNames[c.Op]
 		if !ok {
 			return fmt.Errorf("%w: unknown operation %q", errEncode, c.Op)
@@ -359,7 +486,10 @@ func writeEvents(w io.Writer, batch *channel.Batch) error {
 		if err != nil {
 			return fmt.Errorf("%w: %w", errEncode, err)
 		}
-		fmt.Fprintf(&buf, "id: %s:%d\nevent: %s\ndata: %s\n\n", batch.LSN, c.Index, name, data)
+		if fingerprint != "" {
+			fmt.Fprintf(&buf, "id: %s\n", position{lsn: batch.LSN, index: i, partial: true}.id(fingerprint))
+		}
+		fmt.Fprintf(&buf, "event: %s\ndata: %s\n\n", name, data)
 	}
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -386,16 +516,28 @@ type channelData struct {
 	Channel string `json:"channel"`
 }
 
-// writeChannelEvents writes an event named name for each of channels.
-func writeChannelEvents(w io.Writer, name string, channels []string) error {
+// writeChannelEvents writes an event named name for each of channels. If
+// clearID is set, the events clear the client's last event ID: it then
+// reconnects without one.
+func writeChannelEvents(w io.Writer, name string, channels []string, clearID bool) error {
 	var buf bytes.Buffer
 	for _, c := range channels {
 		data, err := json.Marshal(channelData{Channel: c})
 		if err != nil {
 			return fmt.Errorf("%w: %w", errEncode, err)
 		}
+		if clearID {
+			buf.WriteString("id:\n")
+		}
 		fmt.Fprintf(&buf, "event: %s\ndata: %s\n\n", name, data)
 	}
 	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// writeID writes an event with only an ID, of position lsn: EventSource
+// takes the ID as the client's last, without dispatching an event.
+func writeID(w io.Writer, lsn change.LSN, fingerprint string) error {
+	_, err := fmt.Fprintf(w, "id: %s\n\n", position{lsn: lsn}.id(fingerprint))
 	return err
 }

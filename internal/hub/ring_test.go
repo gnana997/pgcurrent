@@ -43,6 +43,44 @@ func newRetainingHub(retain int, retainFor time.Duration) (*Hub[*change.Transact
 	return h, &now
 }
 
+// TestPosition checks that a subscriber is given the hub's position only
+// once it has taken every value sent to it.
+func TestPosition(t *testing.T) {
+	t.Parallel()
+
+	h, _ := newRetainingHub(3, 0)
+	s := h.Subscribe(struct{}{})
+	position := func(want uint64, wantOK bool, when string) {
+		t.Helper()
+		if pos, ok := h.Position(s); pos != want || ok != wantOK {
+			t.Errorf("%s: Position = %d, %t; want %d, %t", when, pos, ok, want, wantOK)
+		}
+	}
+	position(0, false, "before any value")
+	feed(h, mark(10))
+	position(10, true, "after a mark")
+	feed(h, txn(11), mark(20))
+	position(0, false, "with a value waiting")
+	<-s.C()
+	position(20, true, "once it is taken")
+
+	// A dropped subscriber may have taken every value it was sent, but
+	// not those it was dropped for.
+	for range 64 {
+		feed(h, txn(21))
+	}
+	for range 64 {
+		<-s.C()
+	}
+	position(21, true, "with a full channel taken")
+	for range 65 { // one more than the channel holds
+		feed(h, txn(22))
+	}
+	for range s.C() {
+	}
+	position(0, false, "once dropped")
+}
+
 func TestSubscribeAfter(t *testing.T) {
 	t.Parallel()
 

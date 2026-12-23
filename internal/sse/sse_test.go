@@ -124,22 +124,37 @@ func TestWriteEvents(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := writeEvents(&buf, batch); err != nil {
+	if err := writeEvents(&buf, batch, -1, "5f3e9a01"); err != nil {
 		t.Fatalf("writeEvents: %v", err)
 	}
 	// The newline inside the status is escaped by JSON, so the data stays
 	// on one line.
 	const at = `"commit_time":"2026-12-23T04:05:40Z"`
-	const want = "id: 0/1A2B3C8:0\nevent: insert\n" +
+	// IDs number the changes as the client receives them, not as they
+	// were in the transaction: change 1 was for another channel.
+	const want = "id: 0/1A2B3C8:0.5f3e9a01\nevent: insert\n" +
 		`data: {"channel":"orders","pk":{"id":"7"},"row":{"id":"7","status":"two\nlines"},` + at + "}\n\n" +
-		"id: 0/1A2B3C8:2\nevent: update\n" +
+		"id: 0/1A2B3C8:1.5f3e9a01\nevent: update\n" +
 		`data: {"channel":"orders","pk":{"id":"8"},"old_pk":{"id":"7"},"row":{"id":"8"},"unchanged":["notes"],` + at + "}\n\n" +
-		"id: 0/1A2B3C8:3\nevent: delete\n" +
+		"id: 0/1A2B3C8:2.5f3e9a01\nevent: delete\n" +
 		`data: {"channel":"orders","pk":{"id":"8"},` + at + "}\n\n" +
-		"id: 0/1A2B3C8:4\nevent: reset\n" +
+		"id: 0/1A2B3C8:3.5f3e9a01\nevent: reset\n" +
 		`data: {"channel":"orders",` + at + "}\n\n"
 	if got := buf.String(); got != want {
 		t.Errorf("events =\n%s\nwant\n%s", got, want)
+	}
+
+	// The rest of the transaction after change 1, without IDs.
+	buf.Reset()
+	if err := writeEvents(&buf, batch, 1, ""); err != nil {
+		t.Fatalf("writeEvents: %v", err)
+	}
+	const rest = "event: delete\n" +
+		`data: {"channel":"orders","pk":{"id":"8"},` + at + "}\n\n" +
+		"event: reset\n" +
+		`data: {"channel":"orders",` + at + "}\n\n"
+	if got := buf.String(); got != rest {
+		t.Errorf("events after change 1 =\n%s\nwant\n%s", got, rest)
 	}
 }
 
@@ -157,7 +172,7 @@ func TestWriteEventsEncodeError(t *testing.T) {
 			// even it, when a later change cannot be encoded.
 			batch := &channel.Batch{LSN: 1, Changes: []channel.Change{good, bad}}
 			var buf bytes.Buffer
-			err := writeEvents(&buf, batch)
+			err := writeEvents(&buf, batch, -1, "5f3e9a01")
 			if !errors.Is(err, errEncode) {
 				t.Fatalf("error = %v, want errEncode", err)
 			}
@@ -186,6 +201,7 @@ type fixtureConfig struct {
 	heartbeat time.Duration
 	limits    limits
 	snapshots Snapshotter // nil: streams start with the next change
+	retain    int         // transactions the hub keeps for clients that resume
 	http2     bool        // serve over TLS with HTTP/2 instead of plain HTTP/1.1
 }
 
@@ -205,7 +221,7 @@ func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 
 	channels := parseChannels(t)
 	f := &fixture{
-		hub:      hub.New(channel.NewIndex(channels), hub.Config{Buffer: 8}),
+		hub:      hub.New(channel.NewIndex(channels), hub.Config{Buffer: 8, Retain: cfg.retain}),
 		channels: channels,
 		in:       make(chan *channel.Batch),
 		handled:  make(chan struct{}),
@@ -261,6 +277,17 @@ func (f *fixture) send(t *testing.T, tx *change.Transaction) {
 	case f.in <- batch:
 	case <-time.After(2 * time.Second):
 		t.Fatal("hub did not take the transaction within 2s")
+	}
+}
+
+// mark sends the hub a progress mark: every transaction up to lsn has
+// been sent.
+func (f *fixture) mark(t *testing.T, lsn change.LSN) {
+	t.Helper()
+	select {
+	case f.in <- &channel.Batch{LSN: lsn}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hub did not take the mark within 2s")
 	}
 }
 
@@ -412,8 +439,10 @@ func TestHandlerStreamsTransactions(t *testing.T) {
 	// sent from now on must arrive, in order.
 	for _, lsn := range []string{"0/100", "0/200"} {
 		f.send(t, insert(lsn, "users"))
+		if got := s.next(t); !strings.HasPrefix(got, "id: "+lsn+":0.") {
+			t.Fatalf("line = %q, want the ID of change 0 at %s, with the request's fingerprint", got, lsn)
+		}
 		for _, want := range []string{
-			"id: " + lsn + ":0",
 			"event: insert",
 			`data: {"channel":"users","pk":{"id":"7"},"row":{"id":"7","name":"x"},"commit_time":"2026-12-23T04:05:40Z"}`,
 			"", // the blank line that ends the event
@@ -427,8 +456,12 @@ func TestHandlerStreamsTransactions(t *testing.T) {
 
 // received is one event as a client receives it.
 type received struct {
-	id, name string
-	data     struct {
+	// id is the event's ID without the fingerprint of the request; hasID
+	// reports whether the event has an ID line, even an empty one.
+	id, fingerprint string
+	hasID           bool
+	name            string
+	data            struct {
 		Channel string         `json:"channel"`
 		PK      map[string]any `json:"pk"`
 		Row     map[string]any `json:"row"`
@@ -444,9 +477,20 @@ func (s *stream) nextEvent(t *testing.T) received {
 	t.Helper()
 	var ev received
 	line := s.next(t)
-	if id, ok := strings.CutPrefix(line, "id: "); ok {
-		ev.id = id // events about positions have one
+	for deadline := time.Now().Add(time.Second); strings.HasPrefix(line, ":"); line = s.next(t) {
+		// A ping, then the blank line after it.
+		if time.Now().After(deadline) {
+			t.Fatal("only pings for 1s, want an event")
+		}
+		s.next(t)
+	}
+	if id, ok := strings.CutPrefix(line, "id:"); ok {
+		ev.hasID = true
+		ev.id, ev.fingerprint, _ = cutLast(strings.TrimPrefix(id, " "), ".")
 		line = s.next(t)
+		if line == "" {
+			return ev // only an ID
+		}
 	}
 	var ok bool
 	if ev.name, ok = strings.CutPrefix(line, "event: "); !ok {
@@ -472,19 +516,20 @@ func TestHandlerSendsAllChannelsByDefault(t *testing.T) {
 	s := f.open(t)
 	f.send(t, insert("0/100", "orders"))
 
-	// Both channels on orders, each with only its own columns. They share
-	// the change's position, so their ids are the same.
+	// Both channels on orders, each with only its own columns. One change
+	// is two events, which need IDs of their own: a client that received
+	// only the first resumes with the second.
 	for _, want := range []struct {
-		channel string
-		row     map[string]any
+		id, channel string
+		row         map[string]any
 	}{
-		{"order_ids", map[string]any{"id": "7"}},
-		{"orders", map[string]any{"id": "7", "status": "paid"}},
+		{"0/100:0", "order_ids", map[string]any{"id": "7"}},
+		{"0/100:1", "orders", map[string]any{"id": "7", "status": "paid"}},
 	} {
 		ev := s.nextEvent(t)
-		if ev.id != "0/100:0" || ev.data.Channel != want.channel || !maps.Equal(ev.data.Row, want.row) {
-			t.Errorf("event %s on %s with row %v, want 0/100:0 on %s with row %v",
-				ev.id, ev.data.Channel, ev.data.Row, want.channel, want.row)
+		if ev.id != want.id || ev.data.Channel != want.channel || !maps.Equal(ev.data.Row, want.row) {
+			t.Errorf("event %s on %s with row %v, want %s on %s with row %v",
+				ev.id, ev.data.Channel, ev.data.Row, want.id, want.channel, want.row)
 		}
 	}
 }
@@ -669,7 +714,7 @@ func TestHandlerOverHTTP2(t *testing.T) {
 	}
 	f.send(t, insert("0/100", "orders"))
 	deadline := time.Now().Add(time.Second)
-	for line := s.next(t); line != "id: 0/100:0"; line = s.next(t) {
+	for line := s.next(t); !strings.HasPrefix(line, "id: 0/100:0."); line = s.next(t) {
 		if line != ": ping" && line != "" {
 			t.Fatalf("line = %q, want pings until the event", line)
 		}

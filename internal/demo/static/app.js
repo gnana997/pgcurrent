@@ -239,9 +239,11 @@ const source = new EventSource("events" + location.search);
 
 let opened = 0; // streams opened, counting reconnects
 
+// A stream that resumes sends only the changes missed: it is live at once.
+// One that starts over begins with resets, then rows.
 source.onopen = () => {
   opened++;
-  setStatus("connecting", "Loading rows");
+  setStatus("live", "Live");
 };
 
 source.onerror = () => {
@@ -300,15 +302,19 @@ function receive(message) {
   if (change === null) return;
   change.op = message.type;
   if (change.op === "reset" && change.commit_time === undefined) {
-    // Every stream starts with these; only after a reconnect is there
-    // anything to replace.
+    // Every stream that starts over begins with these; only after a
+    // reconnect is there anything to replace.
+    setStatus("connecting", "Loading rows");
     if (opened > 1) addToSnapshot(change);
     return;
   }
+  // The ID starts with the transaction's commit LSN. Changes sent while the
+  // rows are caught up with have none: their transactions are told apart
+  // by commit time.
   const id = message.lastEventId;
-  const lsn = id.slice(0, id.lastIndexOf(":"));
+  const lsn = id === "" ? "" : id.slice(0, id.indexOf(":"));
 
-  const isNew = current === null || current.lsn !== lsn;
+  const isNew = current === null || current.lsn !== lsn || current.commitTime !== change.commit_time;
   if (isNew) {
     current = { lsn, commitTime: change.commit_time, changes: [], article: null };
     received++;

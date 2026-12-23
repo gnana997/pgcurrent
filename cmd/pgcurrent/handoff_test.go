@@ -45,6 +45,7 @@ func TestHandoffProperty(t *testing.T) {
 	}
 	env := startHandoff(t, dsn)
 	rapid.Check(t, env.check)
+	t.Logf("reconnections with an ID: %d resumed, %d started over", env.resumed.Load(), env.restarted.Load())
 }
 
 var owners = []string{"alice", "bob", "carol"}
@@ -61,8 +62,11 @@ type handoff struct {
 	holders         [2]*pgx.Conn // hold transactions open
 	runs            atomic.Int64
 	ids             atomic.Int64
-	log             logBuffer // the server's log, for failure messages
-	steps           []string  // what the current run did, for failure messages
+	// Of the connections made with a Last-Event-ID, those that resumed
+	// and those that started over with a snapshot.
+	resumed, restarted atomic.Int64
+	log                logBuffer // the server's log, for failure messages
+	steps              []string  // what the current run did, for failure messages
 }
 
 // logBuffer collects log lines.
@@ -153,11 +157,14 @@ channels:
 	go func() {
 		logger := slog.New(slog.NewTextHandler(&h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		served <- serve(ctx, logger, ln, nil, options{
-			dbURL:        dsn,
-			publication:  h.table,
-			slot:         h.table,
-			channels:     channels,
-			authenticate: claimsFromHeaders,
+			dbURL:       dsn,
+			publication: h.table,
+			slot:        h.table,
+			// Few, so that clients that reconnect both resume and, once
+			// what they missed is no longer kept, start over.
+			resumeTransactions: 2,
+			channels:           channels,
+			authenticate:       claimsFromHeaders,
 		})
 	}()
 	t.Cleanup(func() {
@@ -443,8 +450,8 @@ type client struct {
 
 	mu         sync.Mutex
 	rows       map[string]map[string]map[string]any // by channel, then key
-	lastID     string                               // of the last event with one
-	changes    int                                  // events with an ID received
+	lastID     string                               // as EventSource keeps it
+	changes    int                                  // insert, update and delete events received
 	violations []string
 	history    []string // every event, for failure messages
 	cancel     context.CancelFunc
@@ -500,7 +507,7 @@ func (c *client) open(t tb) {
 	go func() {
 		defer close(c.done)
 		defer func() { _ = resp.Body.Close() }()
-		c.read(bufio.NewReader(resp.Body))
+		c.read(bufio.NewReader(resp.Body), req.Header.Get("Last-Event-ID") != "")
 	}()
 }
 
@@ -522,26 +529,59 @@ func (c *client) sawChange() bool {
 	return c.changes > 0
 }
 
-// read applies the stream's events until it ends.
-func (c *client) read(r *bufio.Reader) {
-	var id, name string
+// read applies the stream's events until it ends. It keeps the last event
+// ID as EventSource does: an id field sets it, even to empty, for the event
+// and every later one without an id field, and it takes effect once the
+// event is complete, even an event without data.
+// resuming reports whether the client sent an ID, to count whether it
+// resumed.
+func (c *client) read(r *bufio.Reader, resuming bool) {
+	id := c.lastEventID()
+	var name, data string
+	var hasID, hasData bool
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
 			return
 		}
 		line = strings.TrimSuffix(line, "\n")
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
 		switch {
-		case strings.HasPrefix(line, "id: "):
-			id = strings.TrimPrefix(line, "id: ")
-		case strings.HasPrefix(line, "event: "):
-			name = strings.TrimPrefix(line, "event: ")
-		case strings.HasPrefix(line, "data: "):
-			c.apply(id, name, strings.TrimPrefix(line, "data: "))
 		case line == "":
-			id, name = "", ""
+			if resuming {
+				if name == "reset" && hasID && id == "" {
+					c.h.restarted.Add(1)
+				} else {
+					c.h.resumed.Add(1)
+				}
+				resuming = false
+			}
+			c.mu.Lock()
+			c.lastID = id
+			if !hasData && hasID {
+				c.history = append(c.history, "id "+id)
+			}
+			c.mu.Unlock()
+			if hasData {
+				c.apply(id, hasID, name, data)
+			}
+			name, data, hasID, hasData = "", "", false, false
+		case field == "": // a comment
+		case field == "id":
+			id, hasID = value, true
+		case field == "event":
+			name = value
+		case field == "data":
+			data, hasData = value, true
 		}
 	}
+}
+
+func (c *client) lastEventID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastID
 }
 
 // event is the data of any event.
@@ -554,7 +594,9 @@ type event struct {
 	Rows      []struct{ PK, Row map[string]any }
 }
 
-func (c *client) apply(id, name, data string) {
+// apply applies one event. id is the client's last event ID once it is
+// received, and hasID reports whether the event set it.
+func (c *client) apply(id string, hasID bool, name, data string) {
 	dec := json.NewDecoder(strings.NewReader(data))
 	dec.UseNumber() // numbers compare as the text the server sent
 	var ev event
@@ -564,8 +606,12 @@ func (c *client) apply(id, name, data string) {
 		c.violations = append(c.violations, fmt.Sprintf("%s event: %v", name, err))
 		return
 	}
-	if id != "" {
-		c.lastID = id
+	if !hasID {
+		id = "-"
+	} else if id == "" {
+		id = "(cleared)"
+	}
+	if name == "insert" || name == "update" || name == "delete" {
 		c.changes++
 	}
 	switch {

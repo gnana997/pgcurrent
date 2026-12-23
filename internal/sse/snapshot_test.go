@@ -33,7 +33,7 @@ func newFakeSnapshot(cut snapshot.Cut, rows ...snapshot.Rows) *fakeSnapshot {
 		rows:     rows,
 		cut:      cut,
 		release:  make(chan struct{}),
-		reqs:     make(chan channel.Request, 4),
+		reqs:     make(chan channel.Request, 16),
 		canceled: make(chan error, 4),
 	}
 }
@@ -69,6 +69,7 @@ var orderRows = snapshot.Rows{Channel: "orders", Rows: []snapshot.Row{
 func insertBy(xid uint32, lsn change.LSN, table string) *change.Transaction {
 	tx := insert(lsn.String(), table)
 	tx.XID = xid
+	tx.Events[0].New["id"] = lsn.String() // to tell the inserts apart
 	return tx
 }
 
@@ -113,20 +114,26 @@ func TestHandlerSnapshotThenChanges(t *testing.T) {
 	if ev := s.nextEvent(t); ev.id != "" || ev.name != "snapshot-end" || ev.data.Channel != "orders" {
 		t.Fatalf("event %+v, want snapshot-end for orders", ev)
 	}
+	// Until the client is past the cut, its rows are not those of any
+	// position, so events carry no ID to resume from.
 	var got []string
 	for range want {
 		ev := s.nextEvent(t)
-		got = append(got, ev.id)
+		if ev.hasID {
+			t.Errorf("event %+v before the cut has an ID", ev)
+		}
+		got = append(got, ev.data.PK["id"].(string)+":0")
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("events after the snapshot %v, want %v", got, want)
 	}
 
 	// Past the cut, every transaction is new, whatever its ID: 95 would
-	// read as seen, as an ID from 2^32 transactions later would.
+	// read as seen, as an ID from 2^32 transactions later would. From
+	// there, events have IDs.
 	f.send(t, insertBy(95, 0x2000, "orders"))
 	if ev := s.nextEvent(t); ev.id != "0/2000:0" {
-		t.Errorf("event %s, want the transaction past the cut", ev.id)
+		t.Errorf("event %+v, want the transaction past the cut, with its ID", ev)
 	}
 }
 
@@ -275,8 +282,10 @@ func TestHandlerResets(t *testing.T) {
 func (s *stream) resets(t *testing.T, channels ...string) {
 	t.Helper()
 	for _, name := range channels {
-		if ev := s.nextEvent(t); ev.name != "reset" || ev.id != "" || ev.data.Channel != name || ev.data.CommitTime != "" {
-			t.Fatalf("event %+v, want a reset of %s without an ID or commit time", ev, name)
+		// The empty ID clears the client's: it must not resume from an
+		// ID received before the snapshot's rows replace its own.
+		if ev := s.nextEvent(t); ev.name != "reset" || !ev.hasID || ev.id != "" || ev.data.Channel != name || ev.data.CommitTime != "" {
+			t.Fatalf("event %+v, want a reset of %s with an empty ID and no commit time", ev, name)
 		}
 	}
 }
@@ -288,7 +297,7 @@ func TestWriteSnapshot(t *testing.T) {
 	if err := writeSnapshot(&buf, orderRows); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeChannelEvents(&buf, "snapshot-end", []string{"orders", "users"}); err != nil {
+	if err := writeChannelEvents(&buf, "snapshot-end", []string{"orders", "users"}, false); err != nil {
 		t.Fatal(err)
 	}
 	want := `event: snapshot
