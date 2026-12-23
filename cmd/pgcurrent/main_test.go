@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/gnana997/pgcurrent/internal/channel"
@@ -277,9 +278,14 @@ func TestRunChecksConfigFirst(t *testing.T) {
 		{"missing file", filepath.Join(t.TempDir(), "missing.yaml"), "read config"},
 		{"invalid config", writeConfig(t, "channels:\n  a:\n    table: orders\n"), "columns"},
 		{
+			"auth secret not set",
+			writeConfig(t, "auth:\n  jwt:\n    hs256_secret_env: PGCURRENT_TEST_UNSET\nchannels:\n  a:\n    table: orders\n    columns: [id]\n"),
+			"environment variable PGCURRENT_TEST_UNSET is not set",
+		},
+		{
 			"filter without authentication",
 			writeConfig(t, "channels:\n  mine:\n    table: orders\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n"),
-			`channel "mine": filters need client authentication`,
+			`channel "mine" has a filter, whose values come from clients' claims; configure auth`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -330,35 +336,163 @@ func TestRunIntegration(t *testing.T) {
 	if dsn == "" {
 		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
 	}
+	suffix := time.Now().UnixNano()
+	prefix := fmt.Sprintf("run-test-%d-", suffix)
+	cleanupRows(t, dsn, prefix)
+	addr, stop := startRun(t, options{
+		dbURL:       dsn,
+		publication: "pgcurrent",
+		slot:        fmt.Sprintf("pgcurrent_run_test_%d", suffix),
+		config:      writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
+	})
+
+	data := openEvents(t, "http://"+addr+"/events", nil)
+	event, line := insertUntilReceived(t, t.Context(), dsn, data, prefix)
+	if event != "insert" || !strings.Contains(line, `"pk":{"id":"`) {
+		t.Errorf("event %q with %s, want an insert with the row's key", event, line)
+	}
+	stop()
+}
+
+// TestRunAuthIntegration checks authentication from end to end: with auth
+// configured, a client needs a token, and on a filtered channel each client
+// receives only the rows its token's claims allow.
+func TestRunAuthIntegration(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+
+	// A table of its own, with REPLICA IDENTITY FULL so that a filter on a
+	// column outside the key is allowed, in a publication of its own.
+	suffix := time.Now().UnixNano()
+	table := fmt.Sprintf("run_auth_test_%d", suffix)
+	admin, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, stmt := range []string{"DROP PUBLICATION IF EXISTS " + table, "DROP TABLE IF EXISTS " + table} {
+			if _, err := admin.Exec(context.Background(), stmt); err != nil {
+				t.Errorf("%s: %v", stmt, err)
+			}
+		}
+		_ = admin.Close(context.Background())
+	})
+	for _, stmt := range []string{
+		"CREATE TABLE " + table + " (id int PRIMARY KEY, owner text NOT NULL)",
+		"ALTER TABLE " + table + " REPLICA IDENTITY FULL",
+		"CREATE PUBLICATION " + table + " FOR TABLE " + table,
+	} {
+		if _, err := admin.Exec(t.Context(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	const secret = "a-test-secret-of-at-least-32-bytes"
+	addr, stop := startRun(t, options{
+		dbURL:       dsn,
+		publication: table,
+		slot:        fmt.Sprintf("pgcurrent_auth_test_%d", suffix),
+		config: writeConfig(t, "auth:\n  jwt:\n    hs256_secret_env: TEST_SECRET\n"+
+			"channels:\n  mine:\n    table: "+table+"\n    columns: [id, owner]\n    filter:\n      owner: { claim: sub }\n"),
+		getenv: func(name string) string {
+			if name == "TEST_SECRET" {
+				return secret
+			}
+			return ""
+		},
+	})
+	url := "http://" + addr + "/events?channels=mine"
+
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET without a token: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("without a token: status %d, want 401", resp.StatusCode)
+	}
+
+	token := func(sub string) string {
+		s, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"sub": sub, "exp": time.Now().Add(time.Hour).Unix(),
+		}).SignedString([]byte(secret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	// Alice sends her token in a header, Bob his in the cookie browsers use.
+	alice := openEvents(t, url, http.Header{"Authorization": {"Bearer " + token("alice")}})
+	bob := openEvents(t, url, http.Header{"Cookie": {"pgcurrent_token=" + token("bob")}})
+
+	// Insert a row for each in one transaction, every half second, until
+	// both have received one: rows committed before the slot exists are
+	// never sent.
+	got := map[string]int{}
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(15 * time.Second)
+	for id := 0; got["alice"] == 0 || got["bob"] == 0; {
+		select {
+		case <-tick.C:
+			id += 2
+			if _, err := admin.Exec(t.Context(),
+				"INSERT INTO "+table+" (id, owner) VALUES ($1, 'bob'), ($2, 'alice')", id, id+1); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+		case line := <-alice:
+			got["alice"] += checkOwner(t, "alice", line)
+		case line := <-bob:
+			got["bob"] += checkOwner(t, "bob", line)
+		case <-deadline:
+			t.Fatalf("after 15s, received %v; want rows for both", got)
+		}
+	}
+	stop()
+}
+
+// checkOwner checks line, an event or data line from owner's stream, and
+// returns 1 if it is a data line with owner's row. It fails the test if the
+// row is someone else's.
+func checkOwner(t *testing.T, owner, line string) int {
+	t.Helper()
+	data, ok := strings.CutPrefix(line, "data: ")
+	if !ok {
+		return 0
+	}
+	if !strings.Contains(data, `"owner":"`+owner+`"`) {
+		t.Errorf("%s received %s", owner, data)
+		return 0
+	}
+	return 1
+}
+
+// startRun runs run with opts on a free port until the test ends, and
+// returns the address once it is serving, and a function that stops run
+// and checks that it stopped cleanly.
+func startRun(t *testing.T, opts options) (addr string, stop func()) {
+	t.Helper()
 
 	// run listens itself, so find a free port for it.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	addr := ln.Addr().String()
+	opts.addr = ln.Addr().String()
 	_ = ln.Close()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	suffix := time.Now().UnixNano()
+	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() {
-		done <- run(ctx, slog.New(slog.DiscardHandler), options{
-			dbURL:       dsn,
-			addr:        addr,
-			publication: "pgcurrent",
-			slot:        fmt.Sprintf("pgcurrent_run_test_%d", suffix),
-			config:      writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
-		})
-	}()
+	go func() { done <- run(ctx, slog.New(slog.DiscardHandler), opts) }()
 
-	// run checks the channels before serving; wait until it answers.
-	var data <-chan string
-	for start := time.Now(); data == nil; {
-		if resp, err := http.Head("http://" + addr + "/events"); err == nil {
+	// run checks the channels before serving; wait until it answers, with
+	// any status.
+	for start := time.Now(); ; {
+		if resp, err := http.Head("http://" + opts.addr + "/events"); err == nil {
 			_ = resp.Body.Close()
-			data = openEvents(t, "http://"+addr+"/events")
 			break
 		}
 		select {
@@ -371,27 +505,33 @@ func TestRunIntegration(t *testing.T) {
 		}
 	}
 
-	event, line := insertUntilReceived(t, ctx, dsn, data, fmt.Sprintf("run-test-%d-", suffix))
-	if event != "insert" || !strings.Contains(line, `"pk":{"id":"`) {
-		t.Errorf("event %q with %s, want an insert with the row's key", event, line)
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("run returned %v, want context.Canceled", err)
+	return opts.addr, func() {
+		t.Helper()
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("run returned %v, want context.Canceled", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("run did not return within 10s of cancel")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("run did not return within 10s of cancel")
 	}
 }
 
-// openEvents connects to the stream at url and returns its event and data
-// lines, in a channel that is closed when the stream ends.
-func openEvents(t *testing.T, url string) <-chan string {
+// openEvents connects to the stream at url, with the given request headers
+// if not nil, and returns its event and data lines, in a channel that is
+// closed when the stream ends.
+func openEvents(t *testing.T, url string, header http.Header) <-chan string {
 	t.Helper()
-	resp, err := http.Get(url)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header != nil {
+		req.Header = header
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
@@ -413,23 +553,39 @@ func openEvents(t *testing.T, url string) <-chan string {
 	return lines
 }
 
+// cleanupRows deletes the rows of orders whose items start with prefix when
+// the test ends. Cleanups run in reverse order, so calling it before
+// creating a publication with a column list deletes the rows after the
+// publication is dropped: while it exists, Postgres refuses deletes from a
+// table with REPLICA IDENTITY FULL.
+func cleanupRows(t *testing.T, dsn, prefix string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.Background()
+		db, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Errorf("cleanup: connect: %v", err)
+			return
+		}
+		defer func() { _ = db.Close(ctx) }()
+		if _, err := db.Exec(ctx, `DELETE FROM orders WHERE item LIKE $1`, prefix+"%"); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+}
+
 // insertUntilReceived inserts rows into orders, with items starting with
 // prefix, until one arrives on lines, and returns its event name and data
 // line. Replication starts in the background, and a row inserted before its
 // slot exists is never sent, so a new row is inserted every half second.
-// The rows are deleted when the test ends.
+// The caller deletes the rows, with cleanupRows.
 func insertUntilReceived(t *testing.T, ctx context.Context, dsn string, lines <-chan string, prefix string) (event, data string) {
 	t.Helper()
 	db, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	t.Cleanup(func() {
-		if _, err := db.Exec(context.Background(), `DELETE FROM orders WHERE item LIKE $1`, prefix+"%"); err != nil {
-			t.Errorf("cleanup: %v", err)
-		}
-		_ = db.Close(context.Background())
-	})
+	defer func() { _ = db.Close(context.Background()) }()
 
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
@@ -547,6 +703,8 @@ func TestServeIntegration(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	suffix := time.Now().UnixNano()
+	prefix := fmt.Sprintf("serve-test-%d-", suffix)
+	cleanupRows(t, dsn, prefix)
 
 	// A publication of its own, without the status column: if serve
 	// streamed from the default publication instead, status would appear.
@@ -578,8 +736,7 @@ func TestServeIntegration(t *testing.T) {
 		})
 	}()
 
-	data := openEvents(t, "http://"+ln.Addr().String()+"/events")
-	prefix := fmt.Sprintf("serve-test-%d-", suffix)
+	data := openEvents(t, "http://"+ln.Addr().String()+"/events", nil)
 	event, line := insertUntilReceived(t, ctx, dsn, data, prefix)
 	i := strings.Index(line, prefix)
 	item := line[i : i+strings.IndexByte(line[i:], '"')]

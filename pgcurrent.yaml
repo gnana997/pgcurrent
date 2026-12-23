@@ -1,8 +1,17 @@
-# Channels for the development database (db/seed.sql).
+# Configuration for the development database (db/seed.sql).
 #
-# A channel is one table and the columns clients may receive. Clients
-# subscribe by name, e.g. /events?channels=order_status, and never see
-# other columns. Every table must be in the publication (-publication).
+# Clients authenticate with a JSON Web Token signed with the secret in
+# $PGCURRENT_JWT_SECRET, which make sets for development. `make token`
+# prints a link that signs the demo page in.
+auth:
+  jwt:
+    hs256_secret_env: PGCURRENT_JWT_SECRET
+
+# A channel is one table and the columns clients may receive and, with a
+# filter, the rows: my_orders sends each user only the orders whose user_id
+# is their token's sub claim. Clients subscribe by name, e.g.
+# /events?channels=my_orders. Every table must be in the publication
+# (-publication).
 channels:
   orders:
     table: public.orders
@@ -10,3 +19,8 @@ channels:
   order_status:
     table: public.orders
     columns: [id, status, updated_at]
+  my_orders:
+    table: public.orders
+    columns: [id, item, status, amount, updated_at]
+    filter:
+      user_id: { claim: sub }

@@ -13,7 +13,9 @@ CREATE TABLE orders (
 
 -- Controls which old-row values UPDATE and DELETE messages carry.
 -- DEFAULT sends only the primary key; FULL sends the entire old row.
-ALTER TABLE orders REPLICA IDENTITY DEFAULT;
+-- FULL lets channels filter on user_id, which is not in the key: an
+-- update that moves an order to another user is seen by both.
+ALTER TABLE orders REPLICA IDENTITY FULL;
 
 INSERT INTO orders (user_id, item, status, amount, meta) VALUES
     ('alice', 'Mechanical keyboard', 'pending',   89.00, '{"gift": true}'),

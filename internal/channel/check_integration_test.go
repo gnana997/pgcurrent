@@ -37,18 +37,22 @@ func TestCheckIntegration(t *testing.T) {
 		}
 	})
 
-	// Tables with a composite key, no key, and REPLICA IDENTITY NOTHING,
-	// each published under its own name.
+	// Tables with a composite key, no key, REPLICA IDENTITY NOTHING and
+	// REPLICA IDENTITY FULL, each published under its own name.
 	suffix := time.Now().UnixNano()
 	keyed := fmt.Sprintf("check_keyed_%d", suffix)
 	nokey := fmt.Sprintf("check_nokey_%d", suffix)
 	nothing := fmt.Sprintf("check_nothing_%d", suffix)
+	full := fmt.Sprintf("check_full_%d", suffix)
 	for _, stmt := range []string{
 		"CREATE TABLE " + keyed + " (a int, b int, note text, price numeric, PRIMARY KEY (b, a))",
 		"CREATE TABLE " + nokey + " (a int)",
 		"CREATE TABLE " + nothing + " (a int PRIMARY KEY)",
 		"ALTER TABLE " + nothing + " REPLICA IDENTITY NOTHING",
+		"CREATE TABLE " + full + " (id int PRIMARY KEY, owner text)",
+		"ALTER TABLE " + full + " REPLICA IDENTITY FULL",
 		"CREATE PUBLICATION " + keyed + " FOR TABLE " + keyed,
+		"CREATE PUBLICATION " + full + " FOR TABLE " + full,
 		"CREATE PUBLICATION " + nokey + " FOR TABLE " + nokey + " WITH (publish = 'insert')",
 		"CREATE PUBLICATION " + nothing + " FOR TABLE " + nothing + " WITH (publish = 'insert')",
 	} {
@@ -57,7 +61,7 @@ func TestCheckIntegration(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
-		for _, name := range []string{keyed, nokey, nothing} {
+		for _, name := range []string{keyed, nokey, nothing, full} {
 			for _, stmt := range []string{"DROP PUBLICATION IF EXISTS " + name, "DROP TABLE IF EXISTS " + name} {
 				if _, err := conn.Exec(context.Background(), stmt); err != nil {
 					t.Errorf("%s: %v", stmt, err)
@@ -102,9 +106,14 @@ func TestCheckIntegration(t *testing.T) {
 			wantPK: []string{"b", "a"},
 		},
 		{
-			name: "filter outside the key", publication: "pgcurrent",
-			config: "channels:\n  a:\n    table: orders\n    columns: [id]\n    filter:\n      user_id: { claim: sub }\n",
-			want:   []string{`filter column "user_id" is not in the primary key of public.orders`},
+			name: "filter outside the key", publication: keyed,
+			config: "channels:\n  a:\n    table: " + keyed + "\n    columns: [a, b]\n    filter:\n      note: { claim: sub }\n",
+			want:   []string{`filter column "note" is not in the primary key of public.` + keyed},
+		},
+		{
+			name: "filter outside the key of a full table", publication: full,
+			config: "channels:\n  a:\n    table: " + full + "\n    columns: [id]\n    filter:\n      owner: { claim: sub }\n",
+			wantPK: []string{"id"},
 		},
 		{
 			name: "filter column of another type", publication: keyed,

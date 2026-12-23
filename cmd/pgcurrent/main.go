@@ -1,9 +1,11 @@
 // Command pgcurrent streams committed Postgres changes to clients as
 // Server-Sent Events at GET /events, over HTTP or, with -tls-cert and
 // -tls-key, HTTPS. Clients subscribe to channels, defined in the file given
-// with -config, each a table and the columns clients may see. A page at /
-// shows the stream live in a browser. With -stdout, every transaction is
-// also written to standard output as newline-delimited JSON, unfiltered.
+// with -config, each a table and the columns clients may see and, with a
+// filter, the rows each client may see, chosen by the claims of its JSON
+// Web Token, if the file configures auth. A page at / shows the stream live
+// in a browser. With -stdout, every transaction is also written to standard
+// output as newline-delimited JSON, unfiltered.
 // Logs go to standard error.
 package main
 
@@ -25,8 +27,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/gnana997/pgcurrent/internal/auth"
 	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/gnana997/pgcurrent/internal/channel"
+	"github.com/gnana997/pgcurrent/internal/config"
 	"github.com/gnana997/pgcurrent/internal/demo"
 	"github.com/gnana997/pgcurrent/internal/hub"
 	"github.com/gnana997/pgcurrent/internal/replication"
@@ -90,11 +94,15 @@ type options struct {
 	config      string // channel configuration file, loaded by run into channels
 	publication string
 	slot        string
-	tlsCert     string       // certificate file; HTTPS is served when set
-	tlsKey      string       // private key file for tlsCert
-	demo        bool         // serve the demo page at /
-	stdout      io.Writer    // if not nil, each transaction is also written here as one line of JSON
-	channels    *channel.Set // the channels clients can subscribe to; run adds their primary keys
+	tlsCert     string              // certificate file; HTTPS is served when set
+	tlsKey      string              // private key file for tlsCert
+	demo        bool                // serve the demo page at /
+	stdout      io.Writer           // if not nil, each transaction is also written here as one line of JSON
+	getenv      func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
+
+	// Set by run from the configuration.
+	channels     *channel.Set      // the channels clients can subscribe to, with their tables' keys
+	authenticate sse.Authenticator // nil if clients are not authenticated
 }
 
 // run loads the configuration, checks it against the database, listens on
@@ -111,15 +119,22 @@ func run(ctx context.Context, logger *slog.Logger, opts options) error {
 	if opts.config == "" {
 		return errors.New("-config is required: a YAML file defining the channels clients can subscribe to")
 	}
-	if opts.channels, err = channel.Load(opts.config); err != nil {
+	cfg, err := config.Load(opts.config)
+	if err != nil {
 		return err
 	}
-	// A filter's values come from verified claims, and clients cannot be
-	// authenticated yet: without claims, no client could subscribe.
-	for _, c := range opts.channels.Channels() {
-		if len(c.Filters) > 0 {
-			return fmt.Errorf("config %s: channel %q: filters need client authentication, which this version does not support", opts.config, c.Name)
+	opts.channels = cfg.Channels
+	if cfg.Auth != nil {
+		getenv := opts.getenv
+		if getenv == nil {
+			getenv = os.Getenv
 		}
+		// With a key set, this fetches it: a wrong URL is reported now.
+		a, err := auth.New(ctx, *cfg.Auth, getenv, nil)
+		if err != nil {
+			return fmt.Errorf("config %s: %w", opts.config, err)
+		}
+		opts.authenticate = a.Authenticate
 	}
 	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
@@ -189,7 +204,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, nil, heartbeat))
+	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, opts.authenticate, heartbeat))
 	if opts.demo {
 		mux.Handle("GET /", demo.Handler())
 	}
@@ -219,7 +234,8 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 		}
 	}()
 	base := scheme + "://" + ln.Addr().String()
-	logger.Info("serving events", "url", base+"/events", "channels", opts.channels.Names())
+	logger.Info("serving events", "url", base+"/events", "channels", opts.channels.Names(),
+		"authenticated", opts.authenticate != nil)
 	if opts.demo {
 		logger.Info("serving demo page", "url", base+"/")
 	}

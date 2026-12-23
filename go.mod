@@ -3,6 +3,7 @@ module github.com/gnana997/pgcurrent
 go 1.26.0
 
 require (
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/jackc/pglogrepl v0.0.0-20261204222550-53adf47f3b05
 	github.com/jackc/pgx/v5 v5.13.0
 	go.yaml.in/yaml/v3 v3.0.6

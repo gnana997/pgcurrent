@@ -61,17 +61,22 @@ func parseChannels(t *testing.T) *channel.Set {
 
 // authenticate accepts requests with "Authorization: Org <org>", whose
 // client has the claim org, and requests without the header, whose client
-// has no claims. It refuses any other Authorization.
-func authenticate(r *http.Request) (channel.Claims, error) {
+// has no claims. It refuses any other Authorization. The claims expire
+// after the duration in an Expires-In header, if any.
+func authenticate(r *http.Request) (channel.Claims, time.Time, error) {
+	var expires time.Time
+	if d, err := time.ParseDuration(r.Header.Get("Expires-In")); err == nil {
+		expires = time.Now().Add(d)
+	}
 	auth := r.Header.Get("Authorization")
 	if auth == "" {
-		return nil, nil
+		return nil, expires, nil
 	}
 	org, ok := strings.CutPrefix(auth, "Org ")
 	if !ok {
-		return nil, errors.New("bad credentials")
+		return nil, time.Time{}, errors.New("bad credentials")
 	}
-	return channel.Claims{"org": org}, nil
+	return channel.Claims{"org": org}, expires, nil
 }
 
 // insert returns a transaction at lsn with one insert into table.
@@ -269,15 +274,23 @@ func (f *fixture) openURL(t *testing.T, target string) *stream {
 // openAs opens target with the given Authorization header, if not empty.
 func (f *fixture) openAs(t *testing.T, target, authorization string) *stream {
 	t.Helper()
+	header := http.Header{}
+	if authorization != "" {
+		header.Set("Authorization", authorization)
+	}
+	return f.openWith(t, target, header)
+}
+
+// openWith opens target with the given request headers.
+func (f *fixture) openWith(t *testing.T, target string, header http.Header) *stream {
+	t.Helper()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	if authorization != "" {
-		req.Header.Set("Authorization", authorization)
-	}
+	req.Header = header
 
 	// The handler flushes its headers at once, so Do returns before any
 	// event is sent; without that flush, this would time out.
@@ -526,6 +539,39 @@ func TestHandlerDefaultLeavesOutUnavailableChannels(t *testing.T) {
 	}
 }
 
+// TestHandlerEndsWhenTokenExpires checks that a stream ends when the
+// client's claims expire, after delivering what came before.
+func TestHandlerEndsWhenTokenExpires(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, time.Minute)
+	s := f.openWith(t, f.url+"?channels=users", http.Header{"Expires-In": {"300ms"}})
+	f.send(t, insert("0/100", "users"))
+	if ev := s.nextEvent(t); ev.id != "0/100:0" {
+		t.Fatalf("event %s, want 0/100:0", ev.id)
+	}
+	s.wantEnd(t)
+	select {
+	case <-f.handled:
+	case <-time.After(time.Second):
+		t.Fatal("handler still running after the token expired")
+	}
+}
+
+// TestHandlerWithoutExpiry checks that claims without an expiry keep the
+// stream open.
+func TestHandlerWithoutExpiry(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 50*time.Millisecond)
+	s := f.openAs(t, f.url+"?channels=org_users", "Org a")
+	for range 6 { // three heartbeats, 150ms: well past any accidental expiry
+		if line := s.next(t); line != ": ping" && line != "" {
+			t.Fatalf("line = %q, want pings", line)
+		}
+	}
+}
+
 func TestHandlerRefusesRequests(t *testing.T) {
 	t.Parallel()
 
@@ -558,6 +604,9 @@ func TestHandlerRefusesRequests(t *testing.T) {
 			_ = resp.Body.Close()
 			if resp.StatusCode != tc.status || !strings.Contains(string(body), tc.body) {
 				t.Errorf("response %d %q, want %d containing %q", resp.StatusCode, body, tc.status, tc.body)
+			}
+			if got := resp.Header.Get("WWW-Authenticate"); (tc.status == http.StatusUnauthorized) != (got == "Bearer") {
+				t.Errorf("WWW-Authenticate = %q on a %d response", got, resp.StatusCode)
 			}
 			select {
 			case <-f.handled:

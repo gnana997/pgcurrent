@@ -2,8 +2,6 @@ package channel
 
 import (
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -130,34 +128,6 @@ func TestParseErrors(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestLoad(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "pgcurrent.yaml")
-	if err := os.WriteFile(path, []byte("channels:\n  a:\n    table: t\n    columns: [id]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if !slices.Equal(s.Names(), []string{"a"}) {
-		t.Errorf("Names = %v, want [a]", s.Names())
-	}
-
-	if _, err := Load(filepath.Join(dir, "missing.yaml")); err == nil || !strings.Contains(err.Error(), "read config") {
-		t.Errorf("Load of a missing file = %v, want a read error", err)
-	}
-	bad := filepath.Join(dir, "bad.yaml")
-	if err := os.WriteFile(bad, []byte("channels: {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), bad) {
-		t.Errorf("Load of an invalid file = %v, want an error naming the file", err)
 	}
 }
 

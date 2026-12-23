@@ -30,17 +30,18 @@ import (
 // client.
 const clientWriteTimeout = 10 * time.Second
 
-// An Authenticator returns the verified claims of the client making r, or
-// an error if it cannot verify them.
-type Authenticator func(r *http.Request) (channel.Claims, error)
+// An Authenticator returns the verified claims of the client making r, and
+// when they expire, or an error if it cannot verify them. The zero time
+// means the claims do not expire.
+type Authenticator func(r *http.Request) (claims channel.Claims, expires time.Time, err error)
 
 // Handler returns an http.Handler that streams the changes from h to the
 // client, until the client disconnects, the client falls too far behind,
-// or h stops. The client chooses channels with query parameters (see
-// channel.Set.Request), within what the claims authenticate returns allow;
-// with a nil authenticate, every client has no claims. Every heartbeat
-// without an event, it sends a comment so idle connections are not closed
-// by proxies.
+// h stops, or the client's claims expire. The client chooses channels with
+// query parameters (see channel.Set.Request), within what the claims
+// authenticate returns allow; with a nil authenticate, every client has no
+// claims. Every heartbeat without an event, it sends a comment so idle
+// connections are not closed by proxies.
 func Handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], channels *channel.Set,
 	authenticate Authenticator, heartbeat time.Duration) http.Handler {
 	return handler(logger, h, channels, authenticate, heartbeat, clientWriteTimeout)
@@ -55,10 +56,12 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		log := logger.With("remote", r.RemoteAddr)
 
 		var claims channel.Claims
+		var expires time.Time
 		if authenticate != nil {
 			var err error
-			if claims, err = authenticate(r); err != nil {
+			if claims, expires, err = authenticate(r); err != nil {
 				log.Debug("client not authenticated", "err", err)
+				w.Header().Set("WWW-Authenticate", "Bearer")
 				http.Error(w, "not authenticated", http.StatusUnauthorized)
 				return
 			}
@@ -105,6 +108,16 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		ticker := time.NewTicker(heartbeat)
 		defer ticker.Stop()
 
+		// The stream ends when the claims expire: the client must reconnect,
+		// with a fresh token, to keep receiving changes. A nil channel
+		// never receives, so without an expiry this never fires.
+		var expired <-chan time.Time
+		if !expires.IsZero() {
+			timer := time.NewTimer(time.Until(expires))
+			defer timer.Stop()
+			expired = timer.C
+		}
+
 		for {
 			var err error
 			select {
@@ -124,6 +137,9 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 				_, err = io.WriteString(w, ": ping\n\n")
 			case <-r.Context().Done():
 				return // the client disconnected
+			case <-expired:
+				log.Debug("client's token expired")
+				return
 			}
 			if err == nil {
 				err = rc.Flush()

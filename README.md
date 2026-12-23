@@ -24,11 +24,30 @@ Open http://127.0.0.1:8080/ to watch the changes arrive in a browser, or
 `curl -N http://127.0.0.1:8080/events` for the raw stream. Pass flags
 with `ARGS`, e.g. `make run ARGS="-stdout -v"`. Logs go to stderr.
 
+The development configuration authenticates clients with tokens signed
+with a development secret, which `make` sets. Its `my_orders` channel sends
+each user only their own orders. To watch it as two users side by side,
+sign one in on `localhost` and the other on `127.0.0.1` (browsers keep
+separate cookies for each), by opening the links these print:
+
+```bash
+make token SUB=alice URL='http://localhost:8080/?channels=my_orders'
+make token SUB=bob   URL='http://127.0.0.1:8080/?channels=my_orders'
+```
+
+Then move an order from one user to the other, and it leaves one page and
+appears on the other:
+
+```sql
+UPDATE orders SET user_id = 'bob' WHERE id = 1;
+```
+
 Other targets:
 
 | Target          | Description                                   |
 |-----------------|-----------------------------------------------|
 | `make psql`     | open a `psql` shell on the development database |
+| `make token`    | print a link that signs the demo page in as `SUB` (default `alice`) |
 | `make db-reset` | delete the database volume and re-seed        |
 | `make db-down`  | stop the database                             |
 | `make build`    | build `bin/pgcurrent`                         |
@@ -61,8 +80,8 @@ pgcurrent -config pgcurrent.yaml [flags]
 | `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)), before channel filtering |
 | `-v`      | off | also log keepalives, status updates and client connections |
 
-The server has no authentication yet. It listens on localhost by default;
-put a reverse proxy in front of it before exposing it.
+It listens on localhost by default. Before exposing it, configure
+[authentication](#authentication) and serve HTTPS.
 
 ### HTTPS
 
@@ -108,13 +127,106 @@ At startup, pgcurrent checks each channel against the database:
 
 If any check fails, it refuses to start and lists every problem.
 
+### Filters
+
+A filter limits a channel to the rows a client may see, using the claims
+of its [token](#authentication):
+
+```yaml
+channels:
+  my_orders:
+    table: public.orders
+    columns: [id, item, status, amount]
+    filter:
+      user_id: { claim: sub }        # orders whose user_id is the client's sub claim
+  store_orders:
+    table: public.orders
+    columns: [id, store_id, item, status]
+    filter:
+      store_id: { param: store, allowed_claim: stores }
+```
+
+A filter column takes its values from either:
+- `claim`: a claim of the client's token, one value or a list;
+- `param`: a query parameter the client sends, such as
+  `?channels=store_orders&store=12,14`, each of whose values must be in
+  the list in the `allowed_claim` claim. Without the parameter, the client
+  is refused.
+
+A row matches if its value is one of the client's values; with several
+filter columns, it must match each. `NULL` never matches. A client that
+does not have the claim cannot subscribe to the channel.
+
+When an update moves a row into or out of a client's filter, the client
+receives it as an `insert` or a `delete`, so it can keep an exact copy of
+the rows it may see. That needs the row's value before the update, which
+PostgreSQL sends only for key columns, unless the table has
+`REPLICA IDENTITY FULL`. So, at startup, pgcurrent also checks each filter
+column:
+- it is published, and is a `smallint`, `integer`, `bigint`, `text`,
+  `varchar` or `uuid`;
+- it is part of the primary key, or the table has `REPLICA IDENTITY FULL`.
+
+With `REPLICA IDENTITY FULL`, a publication with a column list must list
+every column of the table, or PostgreSQL refuses updates and deletes on it.
+
+A configuration with a filter needs an `auth` section.
+
+## Authentication
+
+With an `auth` section in the configuration file, every client must send
+a [JSON Web Token](https://datatracker.ietf.org/doc/html/rfc7519); its
+claims decide which channels and rows it receives.
+
+```yaml
+auth:
+  jwt:
+    jwks_url: https://auth.example.com/.well-known/jwks.json
+    issuer: https://auth.example.com/       # optional: required iss
+    audience: pgcurrent                     # optional: required aud
+  cookie: pgcurrent_token                   # the default
+```
+
+pgcurrent verifies tokens with the public keys at `jwks_url`, which must be
+HTTPS. Tokens can be signed with RS256, RS384, RS512, PS256, PS384, PS512,
+ES256, ES384, ES512 or EdDSA. The keys are fetched at startup, so a wrong
+URL is reported at once. They are fetched again, at most once a minute,
+when a token names a key not yet known or the keys are over an hour old,
+so rotated keys are picked up and withdrawn ones stop being trusted. If a
+fetch fails, the keys already fetched stay in use.
+
+Instead of `jwks_url`, `hs256_secret_env` names an environment variable
+holding a shared secret of at least 32 bytes, for tokens signed with HS256.
+Anyone with the secret can sign tokens, so it suits development and
+services that already share one.
+
+A token must have an `exp` claim, and is accepted 30 seconds either side of
+`exp` and `nbf`, for clock skew. The client sends it:
+- in an `Authorization: Bearer <token>` header; or
+- in the cookie named by `cookie`. Browsers' `EventSource` cannot set
+  headers, so pages use the cookie. Set it from your server, `HttpOnly`,
+  `Secure` and `SameSite=Strict` or `Lax`, on a domain pgcurrent shares
+  with the page.
+
+When the token expires, pgcurrent ends the stream. `EventSource`
+reconnects, and with an expired token is refused with
+`401 Unauthorized`, which ends it for good: refresh the cookie before
+`exp`, or reconnect with a new token.
+
+| Status | When |
+|--------|------|
+| `400 Bad Request` | an unknown channel, or a filter parameter that is invalid or missing |
+| `401 Unauthorized` | no token, or one that is invalid or expired |
+| `403 Forbidden` | the token's claims do not allow a requested channel or filter value |
+
 ## Streaming events
 
 `GET /events?channels=orders,order_status` streams the changes on those
 channels as
 [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html),
-in commit order. Without `channels`, the client receives every channel; an
-unknown channel name is answered with `400 Bad Request`.
+in commit order. Without `channels`, the client receives every channel its
+[claims](#authentication) allow; an unknown channel name is answered with
+`400 Bad Request`.
 
 Each change is one event, named after what happened:
 

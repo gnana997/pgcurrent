@@ -71,10 +71,13 @@ body {
 }
 
 .status,
-.count {
+.count,
+.user {
   margin: 0;
   color: var(--muted);
 }
+
+.user strong { color: var(--ink); font-weight: 600; }
 
 .status::before {
   content: "";

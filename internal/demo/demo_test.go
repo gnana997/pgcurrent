@@ -118,7 +118,7 @@ func TestScriptInsertsText(t *testing.T) {
 			t.Errorf("app.js uses %s; insert values with textContent instead", sink)
 		}
 	}
-	if !strings.Contains(script, `new EventSource("events")`) {
+	if !strings.Contains(script, `new EventSource("events" + location.search)`) {
 		t.Error(`app.js does not read the stream from "events", relative to the page`)
 	}
 	// Every event is named, and EventSource passes named events only to

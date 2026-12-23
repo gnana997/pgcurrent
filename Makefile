@@ -1,4 +1,4 @@
-.PHONY: db-up db-down db-reset psql run build test test-integration bench lint changes
+.PHONY: db-up db-down db-reset psql run token build test test-integration bench lint changes
 
 db-up:            ## start Postgres and wait until healthy
 	docker compose up -d --wait
@@ -13,8 +13,18 @@ db-reset:         ## wipe data and re-run db/seed.sql
 psql:             ## open psql as the admin user
 	docker compose exec postgres psql -U postgres -d app
 
+# The secret development tokens are signed with (pgcurrent.yaml, make token).
+# For development only: never use it anywhere else.
+export PGCURRENT_JWT_SECRET ?= pgcurrent-development-secret-not-for-production
+
 run:              ## serve events on 127.0.0.1:8080 (ARGS="-stdout -v" for more)
 	@go run ./cmd/pgcurrent -config pgcurrent.yaml $(ARGS)
+
+SUB ?= alice
+URL ?= http://localhost:8080/
+
+token:            ## print a demo page sign-in link (SUB=bob, URL=http://127.0.0.1:8080/?channels=my_orders)
+	@go run ./scripts/devtoken -sub '$(SUB)' -url '$(URL)'
 
 build:
 	go build -o bin/pgcurrent ./cmd/pgcurrent

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -67,18 +66,16 @@ type Set struct {
 	names   []string              // sorted
 }
 
-// config is the layout of the configuration file.
-type config struct {
-	Channels map[string]channelConfig `yaml:"channels"`
+// Definition is a channel as the configuration file defines it.
+type Definition struct {
+	Table   string                      `yaml:"table"`
+	Columns []string                    `yaml:"columns"`
+	Filter  map[string]FilterDefinition `yaml:"filter"` // by column
 }
 
-type channelConfig struct {
-	Table   string                  `yaml:"table"`
-	Columns []string                `yaml:"columns"`
-	Filter  map[string]filterConfig `yaml:"filter"` // by column
-}
-
-type filterConfig struct {
+// FilterDefinition is a filter column as the configuration file defines
+// it: either Claim, or Param and AllowedClaim.
+type FilterDefinition struct {
 	Claim        string `yaml:"claim"`
 	Param        string `yaml:"param"`
 	AllowedClaim string `yaml:"allowed_claim"`
@@ -91,20 +88,6 @@ const channelsParam = "channels"
 // nameRe limits channel and parameter names to characters that need no
 // escaping in a URL query or a log line.
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-
-// Load reads the channels from the YAML file at path.
-func Load(path string) (*Set, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	s, err := Parse(f)
-	if err != nil {
-		return nil, fmt.Errorf("config %s: %w", path, err)
-	}
-	return s, nil
-}
 
 // Parse reads channels from YAML of the form:
 //
@@ -123,28 +106,35 @@ func Load(path string) (*Set, error) {
 //	    filter:
 //	      store_id: { param: store, allowed_claim: stores }
 //
-// A table without a schema is in "public". A filter column's values come
-// from a claim, or from a query parameter whose values must be in a claim's
-// list. Unknown keys are rejected, so a
-// misspelled setting is reported rather than ignored. Every problem found
-// is reported, not only the first.
+// Unknown keys are rejected, so a misspelled setting is reported rather
+// than ignored. See New for the rest.
 func Parse(r io.Reader) (*Set, error) {
 	dec := yaml.NewDecoder(r)
 	dec.KnownFields(true)
-	var cfg config
+	var cfg struct {
+		Channels map[string]Definition `yaml:"channels"`
+	}
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if len(cfg.Channels) == 0 {
+	return New(cfg.Channels)
+}
+
+// New returns the channels defs defines, by name. A table without a schema
+// is in "public". A filter column's values come from a claim, or from a
+// query parameter whose values must be in a claim's list. Every problem
+// found is reported, not only the first.
+func New(defs map[string]Definition) (*Set, error) {
+	if len(defs) == 0 {
 		return nil, errors.New("no channels defined")
 	}
 
 	s := &Set{
-		byName:  make(map[string]*Channel, len(cfg.Channels)),
+		byName:  make(map[string]*Channel, len(defs)),
 		byTable: make(map[string][]*Channel),
 	}
 	var errs []error
-	for name, cc := range cfg.Channels {
+	for name, cc := range defs {
 		c, err := newChannel(name, cc)
 		if err != nil {
 			errs = append(errs, err)
@@ -166,7 +156,7 @@ func Parse(r io.Reader) (*Set, error) {
 	return s, nil
 }
 
-func newChannel(name string, cc channelConfig) (*Channel, error) {
+func newChannel(name string, cc Definition) (*Channel, error) {
 	if !nameRe.MatchString(name) {
 		return nil, fmt.Errorf("channel %q: name must be 1 to 64 letters, digits, '_' or '-'", name)
 	}
@@ -206,7 +196,7 @@ func newChannel(name string, cc channelConfig) (*Channel, error) {
 	return c, nil
 }
 
-func newFilter(col string, fc filterConfig) (Filter, error) {
+func newFilter(col string, fc FilterDefinition) (Filter, error) {
 	if col == "" {
 		return Filter{}, errors.New("filter: empty column name")
 	}

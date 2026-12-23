@@ -182,13 +182,56 @@ function setStatus(state, text) {
   statusEl.textContent = text;
 }
 
-const source = new EventSource("events");
+// The cookie pgcurrent reads a browser's token from, unless its
+// configuration names another.
+const TOKEN_COOKIE = "pgcurrent_token";
+
+// signIn stores a token given in the page's URL fragment, as in
+// /#token=eyJ..., in the token cookie, then removes it from the address
+// bar. Browsers never send the fragment to servers, so the token stays out
+// of their logs.
+function signIn() {
+  const token = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (!token || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) return;
+  let cookie = TOKEN_COOKIE + "=" + token + "; Path=/; SameSite=Strict";
+  if (location.protocol === "https:") cookie += "; Secure";
+  document.cookie = cookie;
+  history.replaceState(null, "", location.pathname + location.search);
+}
+
+// signedInAs returns the subject of the token in the cookie, to show who is
+// signed in. It does not verify the token: the server does.
+function signedInAs() {
+  const prefix = TOKEN_COOKIE + "=";
+  const cookie = document.cookie.split("; ").find((c) => c.startsWith(prefix));
+  if (!cookie) return null;
+  try {
+    const payload = cookie.slice(prefix.length).split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    // atob returns one character per byte; the payload is UTF-8.
+    const bytes = Uint8Array.from(atob(payload), (c) => c.charCodeAt(0));
+    const sub = JSON.parse(new TextDecoder().decode(bytes)).sub;
+    return typeof sub === "string" ? sub : null;
+  } catch {
+    return null;
+  }
+}
+
+signIn();
+const user = signedInAs();
+if (user !== null) {
+  const userEl = document.getElementById("user");
+  userEl.append("Signed in as ", el("strong", "", user));
+  userEl.hidden = false;
+}
+
+// The page's own query, such as ?channels=my_orders, chooses the channels.
+const source = new EventSource("events" + location.search);
 
 source.onopen = () => setStatus("live", "Live");
 
 source.onerror = () => {
   if (source.readyState === EventSource.CLOSED) {
-    setStatus("closed", "Disconnected. Reload the page to reconnect.");
+    setStatus("closed", "Disconnected. The server stopped or refused the stream: reload to reconnect, or sign in again if your token expired.");
   } else {
     setStatus("reconnecting", "Reconnecting");
   }
