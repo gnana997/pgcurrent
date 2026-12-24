@@ -10,6 +10,9 @@
 //     reports its position with standby status updates.
 //  3. Shutdown: a final status update records the position in the slot,
 //     and closing the connection releases it (or drops a temporary one).
+//
+// When the connection is lost, Stream reconnects and continues from the
+// last transaction it delivered, so that none is sent twice or skipped.
 package replication
 
 import (
@@ -33,6 +36,10 @@ const outputPlugin = "pgoutput"
 // finalTimeout bounds the final status update and progress mark sent when
 // streaming stops.
 const finalTimeout = 2 * time.Second
+
+// silenceLimit is how many status intervals the server may stay silent,
+// though asked to reply, before the connection is taken as lost.
+const silenceLimit = 3
 
 // slotReleaseWait is how long Stream waits for a slot in use to be let
 // go before it gives up. The server process that streamed from the slot
@@ -70,6 +77,11 @@ type Config struct {
 	// (default 60s), otherwise the server terminates the connection.
 	// Default 10s.
 	StatusInterval time.Duration
+
+	// ReconnectMin and ReconnectMax bound the wait before reconnecting
+	// after the connection is lost: it doubles from ReconnectMin after each
+	// failed attempt, up to ReconnectMax. Defaults 1s and 30s.
+	ReconnectMin, ReconnectMax time.Duration
 }
 
 func (c *Config) setDefaults() {
@@ -82,6 +94,12 @@ func (c *Config) setDefaults() {
 	if c.StatusInterval == 0 {
 		c.StatusInterval = 10 * time.Second
 	}
+	if c.ReconnectMin == 0 {
+		c.ReconnectMin = time.Second
+	}
+	if c.ReconnectMax == 0 {
+		c.ReconnectMax = 30 * time.Second
+	}
 }
 
 func (c *Config) validate() error {
@@ -91,6 +109,9 @@ func (c *Config) validate() error {
 	if c.StatusInterval < time.Second {
 		return fmt.Errorf("status interval %s is too short (minimum 1s)", c.StatusInterval)
 	}
+	if c.ReconnectMin < 0 || c.ReconnectMax < c.ReconnectMin {
+		return fmt.Errorf("reconnect waits %s to %s: want 0 < min <= max", c.ReconnectMin, c.ReconnectMax)
+	}
 	return nil
 }
 
@@ -98,7 +119,15 @@ func (c *Config) validate() error {
 // position and sends each committed transaction to out. When the consumer
 // is not ready, Stream waits and the server retains the WAL in the meantime.
 // Stream closes out when it returns. It returns ctx.Err() when ctx is
-// cancelled, or the first error encountered.
+// cancelled, or an error it cannot recover from.
+//
+// Once streaming has started, Stream reconnects whenever the connection is
+// lost or the server restarts, waiting longer after each attempt that
+// fails, and continues just after the last transaction it delivered. It
+// gives up if the database's history may have changed meanwhile: if the
+// server is another one or on another timeline, as after a failover, or if
+// the slot is gone or has moved past that transaction. Errors before
+// streaming has started, as in the configuration, are returned at once.
 //
 // The first value sent is a progress mark just before the position
 // streaming starts from: every transaction after it will be sent. When ctx
@@ -122,11 +151,64 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 		"host", connCfg.Host, "port", connCfg.Port,
 		"database", connCfg.Database, "user", connCfg.User)
 
+	s := &streamer{logger: logger, cfg: cfg, connCfg: connCfg, out: out}
+	for failures := 0; ; failures++ {
+		started, err := s.connect(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !s.streamed || !isTransient(err) {
+			return err
+		}
+		if started {
+			failures = 0
+		}
+		wait := backoff(failures, s.cfg.ReconnectMin, s.cfg.ReconnectMax)
+		logger.Warn("replication connection lost: reconnecting", "err", err, "in", wait.Round(time.Millisecond))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// streamer is what Stream keeps across connections.
+type streamer struct {
+	logger  *slog.Logger
+	cfg     Config
+	connCfg *pgconn.Config
+	out     chan<- *change.Transaction
+
+	pos positions
+	// The server streamed from first, and its timeline. Positions are
+	// comparable only on the same server and timeline.
+	systemID string
+	timeline int32
+	streamed bool // whether streaming has started on any connection
+}
+
+// positions is how far streaming has got.
+type positions struct {
+	// delivered is the end of the last transaction handed to the
+	// consumer, or a later position the server has confirmed has no
+	// transaction before it: every transaction that commits before it has
+	// been sent. The server may discard WAL before it, so it only moves
+	// once a transaction is safely delivered.
+	delivered pglogrepl.LSN
+	// sent is the position of the last transaction or mark sent to out.
+	sent pglogrepl.LSN
+}
+
+// connect streams over one connection until it is lost, or ctx is done.
+// It reports whether streaming started on it. Errors that a new
+// connection may not meet are marked transient.
+func (s *streamer) connect(ctx context.Context) (started bool, err error) {
 	// Replication commands are not regular queries, so this uses the
 	// low-level pgconn connection rather than pgx.Conn.
-	conn, err := pgconn.ConnectConfig(ctx, connCfg)
+	conn, err := pgconn.ConnectConfig(ctx, s.connCfg)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return false, classifyConnect(fmt.Errorf("connect: %w", err))
 	}
 	// ctx may already be cancelled at this point; close with a fresh
 	// context so the connection is still terminated cleanly.
@@ -134,30 +216,78 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 
 	sys, err := pglogrepl.IdentifySystem(ctx, conn)
 	if err != nil {
-		return fmt.Errorf("identify system: %w", err)
+		return false, classify(conn, fmt.Errorf("identify system: %w", err))
 	}
-	logger.Info("identified system",
-		"systemID", sys.SystemID, "timeline", sys.Timeline,
-		"walEnd", sys.XLogPos, "db", sys.DBName)
-
-	start, err := openSlot(ctx, logger, conn, cfg, sys.DBName)
-	if err != nil {
-		return err
+	var start pglogrepl.LSN
+	if !s.streamed {
+		s.logger.Info("identified system",
+			"systemID", sys.SystemID, "timeline", sys.Timeline,
+			"walEnd", sys.XLogPos, "db", sys.DBName)
+		if start, err = openSlot(ctx, s.logger, conn, s.cfg, sys.DBName); err != nil {
+			return false, err
+		}
+		s.systemID, s.timeline = sys.SystemID, sys.Timeline
+		s.pos = positions{delivered: start}
+	} else if start, err = s.resume(ctx, conn, sys); err != nil {
+		return false, classify(conn, err)
 	}
 
 	// Plugin arguments are inserted verbatim into the START_REPLICATION
 	// command, e.g. (proto_version '1', publication_names 'pgcurrent').
-	err = pglogrepl.StartReplication(ctx, conn, cfg.SlotName, start,
+	err = pglogrepl.StartReplication(ctx, conn, s.cfg.SlotName, start,
 		pglogrepl.StartReplicationOptions{PluginArgs: []string{
 			"proto_version '1'",
-			"publication_names " + quoteLiteral(cfg.Publication),
+			"publication_names " + quoteLiteral(s.cfg.Publication),
 		}})
 	if err != nil {
-		return fmt.Errorf("start replication: %w", err)
+		return false, classify(conn, fmt.Errorf("start replication: %w", err))
 	}
-	logger.Info("streaming started", "from", start)
+	if s.streamed {
+		s.logger.Info("streaming resumed", "from", start)
+	} else {
+		s.logger.Info("streaming started", "from", start)
+	}
+	s.streamed = true
 
-	return receiveLoop(ctx, logger, conn, start, cfg.StatusInterval, out)
+	return true, classify(conn, receiveLoop(ctx, s.logger, conn, &s.pos, s.cfg.StatusInterval, s.out))
+}
+
+// resume checks that streaming can continue on conn from where it got,
+// and returns the position to start from: the end of the last transaction
+// delivered. The server skips every transaction that committed before it.
+func (s *streamer) resume(ctx context.Context, conn *pgconn.PgConn, sys pglogrepl.IdentifySystemResult) (pglogrepl.LSN, error) {
+	if err := s.sameHistory(sys); err != nil {
+		return 0, err
+	}
+	info, found, err := findReleasedSlot(ctx, s.logger, conn, s.cfg.SlotName)
+	switch {
+	case err != nil:
+		return 0, err
+	case !found && s.cfg.Temporary:
+		return 0, fmt.Errorf("temporary slot %q was dropped when the connection was lost: "+
+			"transactions committed since cannot be streamed", s.cfg.SlotName)
+	case !found:
+		return 0, fmt.Errorf("slot %q no longer exists: transactions committed since cannot be streamed", s.cfg.SlotName)
+	case info.confirmed > s.pos.delivered:
+		return 0, fmt.Errorf("slot %q has moved on to %s, past the last transaction streamed, at %s: "+
+			"another process may have streamed from it", s.cfg.SlotName, info.confirmed, s.pos.delivered)
+	}
+	if err := info.check(s.cfg.SlotName, sys.DBName); err != nil {
+		return 0, err
+	}
+	return s.pos.delivered, nil
+}
+
+// sameHistory reports whether sys, the server reconnected to, is the one
+// streamed from first, on the same timeline: only then are positions on it
+// the positions streamed.
+func (s *streamer) sameHistory(sys pglogrepl.IdentifySystemResult) error {
+	if sys.SystemID != s.systemID || sys.Timeline != s.timeline {
+		return fmt.Errorf("the database's history may have changed: streaming was from server %s on timeline %d, "+
+			"and is now from server %s on timeline %d, as after a failover or a restore",
+			s.systemID, s.timeline, sys.SystemID, sys.Timeline)
+	}
+	return nil
 }
 
 // openSlot finds or creates the slot to stream from, and returns the
@@ -165,18 +295,7 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 // last; for a new one, the point from which it has every transaction.
 func openSlot(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn, cfg Config, database string) (pglogrepl.LSN, error) {
 	if !cfg.Temporary {
-		info, found, err := findSlot(ctx, conn, cfg.SlotName)
-		if err == nil && found && info.activePID != 0 {
-			logger.Info("slot in use: waiting for it to be let go", "slot", cfg.SlotName, "pid", info.activePID)
-		}
-		for deadline := time.Now().Add(slotReleaseWait); err == nil && found && info.activePID != 0 && time.Now().Before(deadline); {
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-time.After(100 * time.Millisecond):
-			}
-			info, found, err = findSlot(ctx, conn, cfg.SlotName)
-		}
+		info, found, err := findReleasedSlot(ctx, logger, conn, cfg.SlotName)
 		if err != nil {
 			return 0, err
 		}
@@ -203,6 +322,25 @@ func openSlot(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn, cfg
 	}
 	logger.Info("created slot", "slot", slot.SlotName, "temporary", cfg.Temporary, "consistentPoint", start)
 	return start, nil
+}
+
+// findReleasedSlot looks up the slot called name, as findSlot does, and if
+// a server process streams from it, waits up to slotReleaseWait for the
+// process to let it go.
+func findReleasedSlot(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn, name string) (slotInfo, bool, error) {
+	info, found, err := findSlot(ctx, conn, name)
+	if err == nil && found && info.activePID != 0 {
+		logger.Info("slot in use: waiting for it to be let go", "slot", name, "pid", info.activePID)
+	}
+	for deadline := time.Now().Add(slotReleaseWait); err == nil && found && info.activePID != 0 && time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return slotInfo{}, false, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+		info, found, err = findSlot(ctx, conn, name)
+	}
+	return info, found, err
 }
 
 // slotInfo describes an existing replication slot, as pg_replication_slots
@@ -258,7 +396,9 @@ func (s slotInfo) check(name, database string) error {
 	case s.database != database:
 		return fmt.Errorf("slot %q is for database %q, not %q: use another slot name", name, s.database, database)
 	case s.activePID != 0:
-		return fmt.Errorf("slot %q is in use by server process %d: only one process can stream from a slot", name, s.activePID)
+		// Transient: the process may be one whose connection was lost,
+		// and that the server has yet to notice.
+		return transient(fmt.Errorf("slot %q is in use by server process %d: only one process can stream from a slot", name, s.activePID))
 	case s.walStatus == "lost":
 		return fmt.Errorf("slot %q was invalidated, because the server removed WAL it needed "+
 			"(see max_slot_wal_keep_size): drop it with SELECT pg_drop_replication_slot(%s) to start again from the present",
@@ -268,26 +408,29 @@ func (s slotInfo) check(name, database string) error {
 }
 
 // receiveLoop reads messages until ctx is cancelled or an error occurs, and
-// sends each completed transaction to out. It also sends progress marks
-// (transactions without events): one at startLSN, and one whenever its
+// sends each completed transaction to out, moving pos on. It also sends
+// progress marks (transactions without events): one just before
+// pos.delivered unless one was sent already, and one whenever its
 // position moves on without a transaction, as after a keepalive.
 //
 // ReceiveMessage blocks until the server sends something, which on an idle
 // database can take longer than wal_sender_timeout. Each receive therefore
 // waits at most until the next status update is due; a timeout is not an
-// error, it just gives the loop a chance to report its position.
+// error, it just gives the loop a chance to report its position. Each
+// status update asks the server to reply, so a connection the server has
+// not been heard on for silenceLimit status intervals is taken as lost,
+// as one whose network failed without closing it would be.
 //
 // When ctx is cancelled, it reports its position to the server a last time
 // and sends a last mark, each within finalTimeout, and returns ctx.Err().
 func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
-	startLSN pglogrepl.LSN, interval time.Duration, out chan<- *change.Transaction) (err error) {
+	pos *positions, interval time.Duration, out chan<- *change.Transaction) (err error) {
 
 	// received is the position up to which WAL has been read from the
-	// connection. delivered is the end of the last transaction handed to the
-	// consumer; the server may discard WAL before it, so it only moves once
-	// a transaction is safely delivered.
-	received, delivered := startLSN, startLSN
+	// connection.
+	received := pos.delivered
 	nextStatusDeadline := time.Now().Add(interval)
+	heard := time.Now() // when the server last sent anything
 	asm := &assembler{dec: newDecoder()}
 
 	// sendStatus reports both positions to the server. It is a closure, so
@@ -296,30 +439,29 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	sendStatus := func(ctx context.Context) error {
 		err := pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
 			WALWritePosition: received,
-			WALFlushPosition: delivered, // what logical replication treats as confirmed
-			WALApplyPosition: delivered,
+			WALFlushPosition: pos.delivered, // what logical replication treats as confirmed
+			WALApplyPosition: pos.delivered,
+			ReplyRequested:   true, // a keepalive, so that a silent connection shows
 		})
 		if err != nil {
 			return fmt.Errorf("send status update: %w", err)
 		}
-		logger.Debug("sent status update", "received", received, "delivered", delivered)
+		logger.Debug("sent status update", "received", received, "delivered", pos.delivered)
 		nextStatusDeadline = time.Now().Add(interval)
 		return nil
 	}
 
-	// sent is the position of the last transaction or mark sent to out.
-	var sent pglogrepl.LSN
 	// markProgress sends a mark if delivered has moved past sent: every
 	// transaction whose commit record is before delivered has been sent.
 	markProgress := func(ctx context.Context) error {
-		if delivered == 0 || delivered-1 <= sent {
+		if pos.delivered == 0 || pos.delivered-1 <= pos.sent {
 			return nil
 		}
-		if err := deliver(ctx, out, &change.Transaction{LSN: change.LSN(delivered - 1)}, interval,
+		if err := deliver(ctx, out, &change.Transaction{LSN: change.LSN(pos.delivered - 1)}, interval,
 			func() error { return sendStatus(ctx) }); err != nil {
 			return err
 		}
-		sent = delivered - 1
+		pos.sent = pos.delivered - 1
 		return nil
 	}
 
@@ -350,6 +492,9 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 
 	for {
 		if !time.Now().Before(nextStatusDeadline) {
+			if silent := time.Since(heard); silent > silenceLimit*interval {
+				return transient(fmt.Errorf("nothing received from the server for %s", silent.Round(time.Second)))
+			}
 			if err := sendStatus(ctx); err != nil {
 				return err
 			}
@@ -367,10 +512,12 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 			}
 			return fmt.Errorf("receive message: %w", err)
 		}
+		heard = time.Now()
 
 		switch msg := rawMsg.(type) {
 		case *pgproto3.ErrorResponse:
-			return fmt.Errorf("server error: %s (SQLSTATE %s)", msg.Message, msg.Code)
+			// As a PgError, so that its code tells whether to reconnect.
+			return fmt.Errorf("server error: %w", pgconn.ErrorResponseToPgError(msg))
 
 		case *pgproto3.CopyData:
 			if len(msg.Data) == 0 {
@@ -384,8 +531,8 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 					return fmt.Errorf("parse keepalive: %w", err)
 				}
 				logger.Debug("keepalive", "serverWALEnd", ka.ServerWALEnd, "replyRequested", ka.ReplyRequested)
-				delivered = confirmedAfterKeepalive(delivered, ka.ServerWALEnd, asm.inTransaction())
-				received = max(received, delivered)
+				pos.delivered = confirmedAfterKeepalive(pos.delivered, ka.ServerWALEnd, asm.inTransaction())
+				received = max(received, pos.delivered)
 				if err := markProgress(ctx); err != nil {
 					return err
 				}
@@ -405,16 +552,23 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				if err != nil {
 					return err
 				}
+				if end != 0 && end <= pos.delivered {
+					// The server skips what committed before the position
+					// streaming starts from, so this is not expected; were
+					// it sent, the consumer would receive it twice.
+					logger.Warn("skipping a transaction already delivered", "end", end, "delivered", pos.delivered)
+					continue
+				}
 				if tx != nil {
 					if err := deliver(ctx, out, tx, interval, func() error { return sendStatus(ctx) }); err != nil {
 						return err
 					}
-					sent = pglogrepl.LSN(tx.LSN)
+					pos.sent = pglogrepl.LSN(tx.LSN)
 				}
 				// Also reached for empty transactions: nothing to deliver,
 				// but their WAL is no longer needed.
 				if end != 0 {
-					delivered = end
+					pos.delivered = end
 					if tx == nil {
 						if err := markProgress(ctx); err != nil {
 							return err

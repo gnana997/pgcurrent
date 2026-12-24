@@ -57,8 +57,9 @@ services:
       - ./pgcurrent.yaml:/etc/pgcurrent/pgcurrent.yaml:ro
     ports:
       - "127.0.0.1:8080:8080"
-    # pgcurrent exits if its database connection fails, for example while
-    # Postgres restarts; it resumes from its slot when started again.
+    # pgcurrent reconnects when its database connection is lost, but stops
+    # on errors it cannot recover from, as when Postgres is not yet up on
+    # its first start; it resumes from its slot when started again.
     restart: unless-stopped
 
 volumes:

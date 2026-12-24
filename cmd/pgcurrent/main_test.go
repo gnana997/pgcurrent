@@ -887,6 +887,10 @@ func TestRunResumesAfterRestartIntegration(t *testing.T) {
 		publication: "pgcurrent",
 		slot:        slot,
 		config:      writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
+		// As by default: the row inserted while stopped reaches the new
+		// server before the client reconnects, which then resumes from the
+		// transactions kept.
+		resumeTransactions: defaultResumeTransactions,
 	}
 
 	addr, stop := startRun(t, opts)

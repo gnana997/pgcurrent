@@ -35,7 +35,8 @@ import (
 // skips a change: while writers commit, hold transactions open across
 // snapshots and roll them back, move rows between users, change keys and
 // truncate, clients connect, and reconnect as browsers do, and pgcurrent
-// stops, cleanly or as if it crashed, and starts again from its slot.
+// stops, cleanly or as if it crashed, and starts again from its slot, and
+// its replication connection is lost, and reconnects.
 //
 // Each run of the property works on rows of its own run number, which
 // every channel filters by, so runs share one server. make handoff-test
@@ -51,6 +52,7 @@ func TestHandoffProperty(t *testing.T) {
 		env.reconnected.resumed.Load(), env.reconnected.startedOver.Load())
 	t.Logf("pgcurrent stopped %d times (%d closing connections still open) and crashed %d times; reconnections after: %d resumed, %d started over",
 		env.stops.Load(), env.log.closedLate.Load(), env.crashes.Load(), env.afterRestart.resumed.Load(), env.afterRestart.startedOver.Load())
+	t.Logf("replication connection lost %d times, and resumed %d times", env.log.lost.Load(), env.log.resumed.Load())
 	t.Logf("clients that fell behind: %d caught up, %d started over, %d had their stream ended",
 		env.log.caughtUp.Load(), env.log.startedOver.Load(), env.ended.Load())
 }
@@ -111,9 +113,17 @@ type logBuffer struct {
 	// Times replication started, and stops that closed connections still
 	// open.
 	streaming, closedLate atomic.Int64
+	// Times the replication connection was lost, and streaming resumed.
+	lost, resumed atomic.Int64
 }
 
 func (b *logBuffer) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("replication connection lost")) {
+		b.lost.Add(1)
+	}
+	if bytes.Contains(p, []byte("streaming resumed")) {
+		b.resumed.Add(1)
+	}
 	if bytes.Contains(p, []byte("streaming started")) {
 		b.streaming.Add(1)
 	}
@@ -209,8 +219,12 @@ channels:
 		// Short, as a client that does not read holds up a clean stop
 		// until then.
 		shutdownTimeout: 200 * time.Millisecond,
-		channels:        channels,
-		authenticate:    claimsFromHeaders,
+		// Short, as the rows each client should hold are checked once it
+		// has reconnected.
+		reconnectMin: 10 * time.Millisecond,
+		reconnectMax: 50 * time.Millisecond,
+		channels:     channels,
+		authenticate: claimsFromHeaders,
 	}
 	h.addr = "127.0.0.1:0"
 	h.start(t)
@@ -301,27 +315,42 @@ func (h *handoff) stop(crash bool) error {
 
 	h.crashes.Add(1)
 	h.ln.cut()
-	ctx := context.Background()
-	var pid *int
-	if err := h.writer.QueryRow(ctx, "SELECT active_pid FROM pg_replication_slots WHERE slot_name = $1", h.table).Scan(&pid); err != nil {
-		return fmt.Errorf("find the slot's server process: %v", err)
+	// Stopped while it waits to reconnect, it has no connection to report
+	// its position on. (If it reconnects first, it stops cleanly instead:
+	// the history is no less valid.)
+	lost := h.log.lost.Load()
+	if err := h.endReplication(); err != nil {
+		return err
 	}
-	if pid == nil {
-		return errors.New("the slot is not in use")
-	}
-	if _, err := h.writer.Exec(ctx, "SELECT pg_terminate_backend($1)", *pid); err != nil {
-		return fmt.Errorf("end the slot's server process: %v", err)
-	}
-	select {
-	case err := <-served:
-		if err == nil || errors.Is(err, context.Canceled) {
-			return fmt.Errorf("serve returned %v once its replication connection ended", err)
+	for start := time.Now(); h.log.lost.Load() == lost; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 15*time.Second {
+			return errors.New("the replication connection was not lost within 15s of its server process ending")
 		}
-		return nil
-	case <-time.After(15 * time.Second):
-		h.cancel()
-		<-served
-		return errors.New("serve did not return within 15s of its replication connection ending")
+	}
+	h.cancel()
+	if err := <-served; !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("serve: %v", err)
+	}
+	return nil
+}
+
+// endReplication ends the server process streaming from the server's slot,
+// and so its replication connection, once there is one: the server may
+// still be reconnecting after the last time.
+func (h *handoff) endReplication() error {
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		var ended bool
+		err := h.writer.QueryRow(context.Background(),
+			"SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = $1 AND active",
+			h.table).Scan(&ended)
+		switch {
+		case err == nil && ended:
+			return nil
+		case err != nil && !errors.Is(err, pgx.ErrNoRows):
+			return fmt.Errorf("end the slot's server process: %v", err)
+		case time.Since(start) > 15*time.Second:
+			return errors.New("no server process streams from the slot")
+		}
 	}
 }
 
@@ -534,11 +563,20 @@ func (h *handoff) check(rt *rapid.T) {
 				clients[i].pause(clients[i].paused == nil)
 				h.step("client %d paused: %t", i, clients[i].paused != nil)
 			}
-		case 12: // pgcurrent stops, while what follows goes on, or starts again
+		case 12: // pgcurrent stops, or loses its replication connection, while what follows goes on, or starts again
 			if h.served == nil {
 				h.start(rt)
 				h.step("pgcurrent starts")
 			} else if rapid.IntRange(0, 2).Draw(rt, "stop") == 0 {
+				if rapid.IntRange(0, 2).Draw(rt, "interruption") == 0 {
+					// pgcurrent keeps running, and reconnects, while
+					// what follows goes on.
+					if err := h.endReplication(); err != nil {
+						rt.Fatal(err)
+					}
+					h.step("the replication connection is lost")
+					break
+				}
 				crash := rapid.Bool().Draw(rt, "crash")
 				if err := h.stop(crash); err != nil {
 					rt.Fatal(err)
@@ -635,6 +673,9 @@ type client struct {
 	local  string // the address of the client's connection
 	// The server's restarts when the client last connected.
 	restarts int64
+	// Its own, as a browser's: connections it keeps open between streams
+	// are never another client's, which pausing this one would block.
+	http *http.Client
 
 	mu         sync.Mutex
 	rows       map[string]map[string]map[string]any // by channel, then key
@@ -652,7 +693,8 @@ type tb interface {
 }
 
 func (h *handoff) connect(t tb, run int, sub string, channels []string) *client {
-	c := &client{h: h, sub: sub, run: run, channels: channels, rows: map[string]map[string]map[string]any{}}
+	c := &client{h: h, sub: sub, run: run, channels: channels, rows: map[string]map[string]map[string]any{},
+		http: &http.Client{Transport: &http.Transport{}}}
 	c.open(t)
 	return c
 }
@@ -714,7 +756,7 @@ func (c *client) dial(ctx context.Context) (*http.Response, *resumes, error) {
 		GotConn: func(info httptrace.GotConnInfo) { local = info.Conn.LocalAddr().String() },
 	}))
 	restarts := c.h.restarts()
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("GET: %w", err)
 	}
@@ -760,6 +802,7 @@ func (c *client) close() {
 	c.pause(false) // or its reading goroutine never ends
 	c.cancel()
 	<-c.done
+	c.http.CloseIdleConnections()
 }
 
 // reconnect drops the connection and opens a new one.

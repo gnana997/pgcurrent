@@ -139,6 +139,9 @@ type options struct {
 	// stops; those still open are then closed. Zero means
 	// defaultShutdownTimeout.
 	shutdownTimeout time.Duration
+	// reconnectMin and reconnectMax bound the wait before reconnecting to
+	// the database. Zero means the replication package's defaults.
+	reconnectMin, reconnectMax time.Duration
 
 	tlsCert string              // certificate file; HTTPS is served when set
 	tlsKey  string              // private key file for tlsCert
@@ -308,10 +311,12 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	go func() {
 		streamErr <- replication.Stream(ctx, logger,
 			replication.Config{
-				DatabaseURL: opts.dbURL,
-				Publication: opts.publication,
-				SlotName:    opts.slot,
-				Temporary:   opts.temporarySlot,
+				DatabaseURL:  opts.dbURL,
+				Publication:  opts.publication,
+				SlotName:     opts.slot,
+				Temporary:    opts.temporarySlot,
+				ReconnectMin: opts.reconnectMin,
+				ReconnectMax: opts.reconnectMax,
 			}, txs)
 	}()
 

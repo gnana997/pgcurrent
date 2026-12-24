@@ -381,11 +381,17 @@ type testStream struct {
 // receives it.
 func startStream(t *testing.T, dsn, slot string) *testStream {
 	t.Helper()
+	return startStreamWith(t, Config{DatabaseURL: dsn, SlotName: slot, StatusInterval: time.Second})
+}
+
+// startStreamWith starts a Stream with cfg.
+func startStreamWith(t *testing.T, cfg Config) *testStream {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	s := &testStream{txs: make(chan *change.Transaction), err: make(chan error, 1), logs: newRecordingHandler(), cancel: cancel}
 	go func() {
-		s.err <- Stream(ctx, slog.New(s.logs), Config{DatabaseURL: dsn, SlotName: slot, StatusInterval: time.Second}, s.txs)
+		s.err <- Stream(ctx, slog.New(s.logs), cfg, s.txs)
 	}()
 	return s
 }

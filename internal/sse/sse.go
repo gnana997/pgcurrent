@@ -158,9 +158,18 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 
 		w.WriteHeader(http.StatusOK)
 		// Send the headers now: the client's EventSource reports the stream
-		// open without waiting for the first transaction.
-		if err := rc.Flush(); err != nil {
+		// open without waiting for the first transaction. Within the write
+		// timeout, as every write: a client that takes nothing would
+		// otherwise hold the handler for good.
+		setWriteDeadline(rc, limit.writeTimeout)
+		err = rc.Flush()
+		clearWriteDeadline(rc)
+		switch {
+		case errors.Is(err, http.ErrNotSupported):
 			log.Warn("response cannot be streamed", "err", err)
+			return
+		case err != nil:
+			log.Debug("write failed", "err", err) // usually the client went away
 			return
 		}
 

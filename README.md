@@ -537,6 +537,15 @@ instance its own with `-slot`. A slot in use is often still held by the
 previous run for a moment after it stopped, so pgcurrent waits up to 10
 seconds for it before giving up.
 
+If its connection to PostgreSQL is lost, or PostgreSQL restarts,
+pgcurrent reconnects, waiting longer after each failed attempt, up to 30
+seconds, and continues from the last transaction it sent: clients stay
+connected, and miss nothing. A connection on which PostgreSQL stays silent
+for 30 seconds, as when the network fails without closing it, counts as
+lost. pgcurrent stops instead if it cannot be sure it continues the same
+history: if the slot is gone, or the server is on another timeline, as
+after a failover.
+
 While pgcurrent is stopped, PostgreSQL keeps all WAL written since, so that
 pgcurrent can catch up. Set `max_slot_wal_keep_size` to bound it: past that
 size, PostgreSQL invalidates the slot to free the disk, and pgcurrent

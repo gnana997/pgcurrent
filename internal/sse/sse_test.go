@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -840,4 +841,53 @@ func TestHandlerRejectsOtherMethods(t *testing.T) {
 	if got := resp.Header.Get("Allow"); !strings.Contains(got, "GET") {
 		t.Errorf("Allow = %q, want it to list GET", got)
 	}
+}
+
+// TestHandlerHeadersTimeOut checks that a client that takes nothing, not
+// even the response's headers, does not hold its handler: the first write
+// has the write timeout too.
+func TestHandlerHeadersTimeOut(t *testing.T) {
+	t.Parallel()
+	f := newFixtureWith(t, fixtureConfig{limits: limits{writeTimeout: 50 * time.Millisecond}})
+	w := &stuckWriter{header: http.Header{}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.events.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/events?channels=orders", nil))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler still waits on a client that takes nothing after 5s")
+	}
+}
+
+// stuckWriter is a ResponseWriter to a client that takes nothing: a flush
+// blocks until its write deadline, if one is set.
+type stuckWriter struct {
+	header   http.Header
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+func (w *stuckWriter) Header() http.Header         { return w.header }
+func (w *stuckWriter) WriteHeader(int)             {}
+func (w *stuckWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (w *stuckWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.deadline = t
+	return nil
+}
+
+func (w *stuckWriter) FlushError() error {
+	w.mu.Lock()
+	deadline := w.deadline
+	w.mu.Unlock()
+	if deadline.IsZero() {
+		select {} // as long as the client takes nothing
+	}
+	time.Sleep(time.Until(deadline))
+	return os.ErrDeadlineExceeded
 }
