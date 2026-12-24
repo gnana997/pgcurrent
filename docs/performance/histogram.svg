@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img">
+<title>Histogram of latency from commit to browser</title>
+<style>
+text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: #666666; font-size: 12px; }
+.bg { fill: #ffffff; }
+.title { fill: #191919; font-size: 16px; font-weight: 600; }
+.subtitle { font-size: 13px; }
+.label { fill: #191919; }
+.tick { font-variant-numeric: tabular-nums; }
+.grid { stroke: #e7e7e7; stroke-width: 1; }
+.axis { stroke: #c2c2c2; stroke-width: 1; }
+.line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.dot { stroke: #ffffff; stroke-width: 2; }
+.s1 { stroke: #257de0; } .f1 { fill: #257de0; }
+.s2 { stroke: #f47230; } .f2 { fill: #f47230; }
+.s3 { stroke: #00b894; } .f3 { fill: #00b894; }
+.muted { stroke: #666666; stroke-width: 1.5; } .fmuted { fill: #666666; }
+@media (prefers-color-scheme: dark) {
+  text { fill: #9c9c9c; }
+  .bg { fill: #191919; }
+  .title, .label { fill: #efefef; }
+  .grid { stroke: #303030; }
+  .axis { stroke: #474747; }
+  .dot { stroke: #191919; }
+  .s1 { stroke: #338ced; } .f1 { fill: #338ced; }
+  .s2 { stroke: #e76624; } .f2 { fill: #e76624; }
+  .s3 { stroke: #00a888; } .f3 { fill: #00a888; }
+  .muted { stroke: #9c9c9c; } .fmuted { fill: #9c9c9c; }
+}
+</style>
+<rect x="0.0" y="0.0" width="760.0" height="420.0" rx="8.0" class="bg"/>
+<text x="16.0" y="28.0" text-anchor="start" class="title">How late changes arrived, 20,000 clients on all</text>
+<text x="16.0" y="50.0" text-anchor="start" class="subtitle">Share of changes by milliseconds from commit to browser.</text>
+<text x="16.0" y="388.0" text-anchor="start">Measured on one machine: AMD Ryzen AI 9 HX 370 w/ Radeon 890M, 24 threads; PostgreSQL 17.12; k6 v2.4.0.</text>
+<text x="16.0" y="406.0" text-anchor="start">The busy k6 read all the streams but the probe&#39;s: its own delay in reading adds to pgcurrent&#39;s.</text>
+<line x1="72.0" y1="324.0" x2="736.0" y2="324.0" class="grid"/>
+<text x="64.0" y="328.0" text-anchor="end" class="tick">0%</text>
+<line x1="72.0" y1="276.0" x2="736.0" y2="276.0" class="grid"/>
+<text x="64.0" y="280.0" text-anchor="end" class="tick">10%</text>
+<line x1="72.0" y1="228.0" x2="736.0" y2="228.0" class="grid"/>
+<text x="64.0" y="232.0" text-anchor="end" class="tick">20%</text>
+<line x1="72.0" y1="180.0" x2="736.0" y2="180.0" class="grid"/>
+<text x="64.0" y="184.0" text-anchor="end" class="tick">30%</text>
+<line x1="72.0" y1="132.0" x2="736.0" y2="132.0" class="grid"/>
+<text x="64.0" y="136.0" text-anchor="end" class="tick">40%</text>
+<line x1="72.0" y1="84.0" x2="736.0" y2="84.0" class="grid"/>
+<text x="64.0" y="88.0" text-anchor="end" class="tick">50%</text>
+<line x1="72.0" y1="324.0" x2="736.0" y2="324.0" class="axis"/>
+<rect x="72.0" y="62.0" width="12" height="12" rx="3" class="f1"/>
+<text x="90.0" y="72.0" text-anchor="start" class="label">10 probe clients</text>
+<rect x="229.2" y="62.0" width="12" height="12" rx="3" class="fmuted"/>
+<text x="247.2" y="72.0" text-anchor="start" class="label">busy k6</text>
+<path d="M109.9 324.0 V324.0 Q109.9 323.9 110.0 323.9 H129.8 Q129.9 323.9 129.9 324.0 V324.0 Z" class="fmuted"/>
+<text x="108.9" y="342.0" text-anchor="middle" class="tick">2–5</text>
+<path d="M161.7 324.0 V317.7 Q161.7 313.7 165.7 313.7 H177.7 Q181.7 313.7 181.7 317.7 V324.0 Z" class="f1"/>
+<path d="M183.7 324.0 V324.0 Q183.7 320.3 187.4 320.3 H199.9 Q203.7 320.3 203.7 324.0 V324.0 Z" class="fmuted"/>
+<text x="182.7" y="342.0" text-anchor="middle" class="tick">5–10</text>
+<path d="M235.4 324.0 V264.4 Q235.4 260.4 239.4 260.4 H251.4 Q255.4 260.4 255.4 264.4 V324.0 Z" class="f1"/>
+<path d="M257.4 324.0 V318.8 Q257.4 314.8 261.4 314.8 H273.4 Q277.4 314.8 277.4 318.8 V324.0 Z" class="fmuted"/>
+<text x="256.4" y="342.0" text-anchor="middle" class="tick">10–20</text>
+<path d="M309.2 324.0 V111.0 Q309.2 107.0 313.2 107.0 H325.2 Q329.2 107.0 329.2 111.0 V324.0 Z" class="f1"/>
+<path d="M331.2 324.0 V307.5 Q331.2 303.5 335.2 303.5 H347.2 Q351.2 303.5 351.2 307.5 V324.0 Z" class="fmuted"/>
+<text x="330.2" y="342.0" text-anchor="middle" class="tick">20–50</text>
+<path d="M383.0 324.0 V185.2 Q383.0 181.2 387.0 181.2 H399.0 Q403.0 181.2 403.0 185.2 V324.0 Z" class="f1"/>
+<path d="M405.0 324.0 V212.7 Q405.0 208.7 409.0 208.7 H421.0 Q425.0 208.7 425.0 212.7 V324.0 Z" class="fmuted"/>
+<text x="404.0" y="342.0" text-anchor="middle" class="tick">50–100</text>
+<path d="M456.8 324.0 V282.5 Q456.8 278.5 460.8 278.5 H472.8 Q476.8 278.5 476.8 282.5 V324.0 Z" class="f1"/>
+<path d="M478.8 324.0 V157.7 Q478.8 153.7 482.8 153.7 H494.8 Q498.8 153.7 498.8 157.7 V324.0 Z" class="fmuted"/>
+<text x="477.8" y="342.0" text-anchor="middle" class="tick">100–200</text>
+<path d="M530.6 324.0 V324.0 Q530.6 323.2 531.4 323.2 H549.7 Q550.6 323.2 550.6 324.0 V324.0 Z" class="f1"/>
+<path d="M552.6 324.0 V234.2 Q552.6 230.2 556.6 230.2 H568.6 Q572.6 230.2 572.6 234.2 V324.0 Z" class="fmuted"/>
+<text x="551.6" y="342.0" text-anchor="middle" class="tick">200–500</text>
+<path d="M626.3 324.0 V267.4 Q626.3 263.4 630.3 263.4 H642.3 Q646.3 263.4 646.3 267.4 V324.0 Z" class="fmuted"/>
+<text x="625.3" y="342.0" text-anchor="middle" class="tick">500–1,000</text>
+<path d="M700.1 324.0 V321.7 Q700.1 317.7 704.1 317.7 H716.1 Q720.1 317.7 720.1 321.7 V324.0 Z" class="fmuted"/>
+<text x="699.1" y="342.0" text-anchor="middle" class="tick">1,000–2,000</text>
+<text x="404.0" y="360.0" text-anchor="middle">milliseconds</text>
+</svg>

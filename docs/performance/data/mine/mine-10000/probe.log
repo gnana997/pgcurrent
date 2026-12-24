@@ -1,0 +1,22 @@
+
+
+  █ TOTAL RESULTS 
+
+    CUSTOM
+    change_latency...: avg=248.34µs min=-457031ns med=297.48µs p(90)=607.59µs p(95)=773.55µs p(99)=1.1ms max=1.23ms
+    latency_le_1ms...: 56     0.808473/s
+    latency_le_2ms...: 2      0.028874/s
+    sse_event........: 124    1.79019/s
+    streams_opened...: 10     0.14437/s
+
+    EXECUTION
+    vus..............: 10     min=10     max=10
+    vus_max..........: 10     min=10     max=10
+
+    NETWORK
+    data_received....: 18 kB  256 B/s
+    data_sent........: 3.1 kB 45 B/s
+
+
+
+time="2026-12-24T13:09:22+05:30" level=error msg="test run was aborted because k6 received a 'interrupt' signal"

@@ -1,4 +1,4 @@
-.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench lint changes
+.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench loadtest charts lint changes
 
 db-up:            ## start Postgres and wait until healthy
 	docker compose up -d --wait postgres
@@ -46,6 +46,14 @@ BENCH ?= .
 
 bench:            ## run benchmarks (BENCH=regex to choose, ARGS="-count 10" to repeat)
 	go test -run '^$$' -bench '$(BENCH)' -benchmem $(ARGS) ./...
+
+loadtest: db-up     ## load test with k6 (CLIENTS="100 1000", CHANNEL=all|mine, RATE, MEASURE: see loadtest/run.sh)
+	./loadtest/run.sh
+
+RESULTS ?= docs/performance/data
+
+charts:           ## draw docs/performance/*.svg from the runs in RESULTS (all/ and mine/)
+	go run ./loadtest/chart -results '$(RESULTS)' -out docs/performance
 
 lint:
 	go vet ./...

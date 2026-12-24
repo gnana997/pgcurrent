@@ -1,0 +1,15 @@
+pgbench (17.12)
+transaction type: /dev/stdin
+scaling factor: 1
+query mode: simple
+number of clients: 4
+number of threads: 2
+maximum number of tries: 1
+duration: 60 s
+number of transactions actually processed: 60143
+number of failed transactions: 0 (0.000%)
+latency average = 0.531 ms
+latency stddev = 0.405 ms
+rate limit schedule lag: avg 0.071 (max 8.695) ms
+initial connection time = 6.868 ms
+tps = 1002.490934 (without initial connection time)

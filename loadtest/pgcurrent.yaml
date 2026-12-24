@@ -1,0 +1,15 @@
+# Channels for load tests (loadtest/schema.sql): all sends every client
+# every row; mine sends each client only the rows of its token's user.
+auth:
+  jwt:
+    hs256_secret_env: PGCURRENT_JWT_SECRET
+
+channels:
+  all:
+    table: public.loadtest_orders
+    columns: [id, user_id, item, amount, created_at]
+  mine:
+    table: public.loadtest_orders
+    columns: [id, item, amount, created_at]
+    filter:
+      user_id: { claim: sub }

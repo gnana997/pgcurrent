@@ -55,6 +55,8 @@ Other targets:
 | `make test-integration` | also run integration tests against the development database (`PGCURRENT_TEST_DB`) |
 | `make handoff-test` | check, over 10,000 random histories of writes, held transactions, truncates and reconnects, that every client's rows match the database (`CHECKS=` to change; about 5 minutes) |
 | `make bench`    | run benchmarks; `BENCH=IndexMatch` picks some, `ARGS="-count 10"` repeats them for `benchstat` |
+| `make loadtest` | load test with k6 against the development database (see [Performance](docs/performance.md#running-the-tests)) |
+| `make charts`   | draw the performance charts from the load tests' results |
 | `make lint`     | run `go vet` and `golangci-lint`              |
 
 The development database runs PostgreSQL 17. To use another version, recreate
@@ -591,6 +593,13 @@ SELECT pg_drop_replication_slot('pgcurrent');
 With `-temporary-slot`, the slot is dropped when pgcurrent stops, and each
 run starts from the present: it never keeps WAL while pgcurrent is stopped,
 but clients start over after a restart.
+
+## Performance
+
+On one machine, pgcurrent held 20,000 clients on 5 PostgreSQL connections,
+sending each user only their own rows with a p99 under 2 ms from commit to
+browser. [Performance](docs/performance.md) has the charts, the setup and
+its limits, and how to run the tests.
 
 ## License
 

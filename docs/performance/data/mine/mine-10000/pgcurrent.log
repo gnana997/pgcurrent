@@ -1,0 +1,8 @@
+time=2026-12-24T13:08:12.521+05:30 level=INFO msg=starting
+time=2026-12-24T13:08:12.521+05:30 level=INFO msg="serving events" url=http://127.0.0.1:8090/events channels="[all mine]" authenticated=true
+time=2026-12-24T13:08:12.521+05:30 level=INFO msg="serving demo page" url=http://127.0.0.1:8090/
+time=2026-12-24T13:08:12.521+05:30 level=INFO msg=connecting host=127.0.0.1 port=5432 database=app user=pgcurrent
+time=2026-12-24T13:08:12.529+05:30 level=INFO msg="identified system" systemID=7722193693684998178 timeline=1 walEnd=2/8FDCA918 db=app
+time=2026-12-24T13:08:12.534+05:30 level=INFO msg="created slot" slot=pgcurrent_loadtest temporary=true consistentPoint=2/8FDCA9B0
+time=2026-12-24T13:08:12.534+05:30 level=INFO msg="streaming started" from=2/8FDCA9B0
+time=2026-12-24T13:09:22.762+05:30 level=INFO msg=bye
