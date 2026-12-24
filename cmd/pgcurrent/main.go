@@ -89,7 +89,12 @@ func main() {
 	flag.BoolVar(&opts.demo, "demo", true, "serve a page at / that shows the stream live; -demo=false to turn it off")
 	stdout := flag.Bool("stdout", false, "also write each transaction to stdout as one line of JSON")
 	verbose := flag.Bool("v", false, "verbose: also log keepalives, status updates and client connections")
+	printVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *printVersion {
+		fmt.Println("pgcurrent", buildVersion())
+		return
+	}
 	if opts.snapshotConns < 1 || opts.snapshotConns > math.MaxInt32 {
 		fmt.Fprintln(os.Stderr, "-snapshot-conns must be at least 1")
 		os.Exit(2)
@@ -262,7 +267,7 @@ func loadTLS(certFile, keyFile string) (*tls.Config, error) {
 // input is closed, the hub closes every subscription, every SSE handler
 // returns, and the HTTP server, with no open streams left, shuts down.
 func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig *tls.Config, opts options) error {
-	logger.Info("starting")
+	logger.Info("starting", "version", buildVersion())
 
 	// Cancelling ctx stops Stream, which starts the shutdown above.
 	ctx, cancel := context.WithCancel(ctx)

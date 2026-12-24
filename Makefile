@@ -1,4 +1,4 @@
-.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench loadtest charts demo-gif lint changes
+.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench loadtest charts demo-gif release-snapshot lint changes
 
 db-up:            ## start Postgres and wait until healthy
 	docker compose up -d --wait postgres
@@ -57,6 +57,9 @@ charts:           ## draw docs/performance/*.svg from the runs in RESULTS (all/ 
 
 demo-gif: db-up build  ## record docs/demo.gif (needs Chrome and ffmpeg)
 	go -C scripts/demogif run . -pgcurrent '$(CURDIR)/bin/pgcurrent' -out '$(CURDIR)/docs/demo.gif'
+
+release-snapshot:  ## build a release into dist/ without publishing it (needs goreleaser)
+	goreleaser release --snapshot --clean
 
 lint:
 	go vet ./...

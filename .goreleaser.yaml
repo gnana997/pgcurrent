@@ -1,0 +1,66 @@
+# Releases: binaries for each platform, their checksums, and a multi-arch
+# image on ghcr.io, built when a version tag (v1.2.3) is pushed. To try a
+# release locally without publishing anything:
+#
+#   make release-snapshot
+version: 2
+
+project_name: pgcurrent
+
+builds:
+  - main: ./cmd/pgcurrent
+    binary: pgcurrent
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version=v{{ .Version }}
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - pgcurrent.yaml
+
+checksum:
+  name_template: checksums.txt
+
+dockers_v2:
+  - dockerfile: release.Dockerfile
+    images:
+      - ghcr.io/gnana997/pgcurrent
+    tags:
+      - "v{{ .Version }}"
+      - "{{ if not .Prerelease }}v{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      org.opencontainers.image.title: "{{ .ProjectName }}"
+      org.opencontainers.image.description: Stream PostgreSQL changes to browsers and services over Server-Sent Events
+      org.opencontainers.image.source: "{{ .GitURL }}"
+      org.opencontainers.image.version: "v{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.created: "{{ .Date }}"
+      org.opencontainers.image.licenses: Apache-2.0
+
+changelog:
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  prerelease: auto

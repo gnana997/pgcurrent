@@ -8,6 +8,21 @@ Server-Sent Events, built on PostgreSQL logical replication.
 > **Status:** early development. Not ready for production use; APIs and
 > configuration will change.
 
+## Install
+
+Download a binary for Linux, macOS or Windows from the
+[releases](https://github.com/gnana997/pgcurrent/releases), run the image:
+
+```bash
+docker run ghcr.io/gnana997/pgcurrent -version
+```
+
+or build it with Go:
+
+```bash
+go install github.com/gnana997/pgcurrent/cmd/pgcurrent@latest
+```
+
 ## Requirements
 
 - Go 1.26+
@@ -61,6 +76,7 @@ Other targets:
 | `make loadtest` | load test with k6 against the development database (see [Performance](docs/performance.md#running-the-tests)) |
 | `make charts`   | draw the performance charts from the load tests' results |
 | `make demo-gif` | record `docs/demo.gif`, the demo above (needs Chrome and `ffmpeg`) |
+| `make release-snapshot` | build a release's binaries, archives and images into `dist/` without publishing them (needs `goreleaser`) |
 | `make lint`     | run `go vet` and `golangci-lint`              |
 
 The development database runs PostgreSQL 17. To use another version, recreate
@@ -91,6 +107,7 @@ pgcurrent -config pgcurrent.yaml [flags]
 | `-demo`   | on  | serve a page at `/` that shows the stream live; `-demo=false` turns it off |
 | `-stdout` | off | also write each transaction to stdout as one line of JSON ([NDJSON](https://github.com/ndjson/ndjson-spec)), before channel filtering |
 | `-v`      | off | also log keepalives, status updates and client connections |
+| `-version` | | print the version and exit |
 
 It listens on localhost by default. Before exposing it, configure
 [authentication](#authentication) and serve HTTPS.

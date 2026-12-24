@@ -42,6 +42,11 @@ jobs:
         with:
           version: v2.13.2
 
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: check
+
       # The demo GIF's recorder is a module of its own, for its browser
       # dependency.
       - name: go mod tidy, go vet (scripts/demogif)
