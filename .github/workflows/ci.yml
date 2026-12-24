@@ -42,6 +42,18 @@ jobs:
         with:
           version: v2.13.2
 
+      # The demo GIF's recorder is a module of its own, for its browser
+      # dependency.
+      - name: go mod tidy, go vet (scripts/demogif)
+        run: |
+          go -C scripts/demogif mod tidy -diff
+          go -C scripts/demogif vet ./...
+
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.13.2
+          working-directory: scripts/demogif
+
   test:
     name: test (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest

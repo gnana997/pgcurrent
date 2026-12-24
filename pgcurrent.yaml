@@ -1,8 +1,9 @@
 # Configuration for the development database (db/seed.sql).
 #
 # Clients authenticate with a JSON Web Token signed with the secret in
-# $PGCURRENT_JWT_SECRET, which make sets for development. `make token`
-# prints a link that signs the demo page in.
+# $PGCURRENT_JWT_SECRET, which make sets for development to a published
+# secret: the demo page signs browsers in as anyone, and `make token`
+# prints a token.
 auth:
   jwt:
     hs256_secret_env: PGCURRENT_JWT_SECRET

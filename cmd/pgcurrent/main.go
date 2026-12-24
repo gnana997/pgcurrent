@@ -59,6 +59,9 @@ const (
 	// defaultShutdownTimeout bounds how long streams get to end once the
 	// server stops: long enough to send each client its last position.
 	defaultShutdownTimeout = 5 * time.Second
+	// signInTTL is how long the demo page's sign-in lasts, with the
+	// development secret.
+	signInTTL = 24 * time.Hour
 )
 
 func main() {
@@ -163,6 +166,11 @@ type options struct {
 	// Set by run from the configuration.
 	channels     *channel.Set      // the channels clients can subscribe to, with their tables' keys
 	authenticate sse.Authenticator // nil if clients are not authenticated
+	// signIn signs tokens for the demo page's sign-in, setting cookie; nil
+	// unless tokens are verified with the development secret, which anyone
+	// can sign with anyway.
+	signIn func(sub string, ttl time.Duration) (string, error)
+	cookie string
 }
 
 // run loads the configuration, checks it against the database, listens on
@@ -195,6 +203,11 @@ func run(ctx context.Context, logger *slog.Logger, opts options) error {
 			return fmt.Errorf("config %s: %w", opts.config, err)
 		}
 		opts.authenticate = a.Authenticate
+		if a.Development() {
+			logger.Warn("tokens are verified with the published development secret, so anyone can sign in as anyone: " +
+				"use a secret of your own anywhere but your own machine")
+			opts.signIn, opts.cookie = a.Sign, a.Cookie()
+		}
 	}
 	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
@@ -284,6 +297,11 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, opts.authenticate, snapshots.Read, heartbeat))
 	if opts.demo {
 		mux.Handle("GET /", demo.Handler())
+		if opts.signIn != nil {
+			signIn := demo.SignIn(opts.cookie, tlsConfig != nil, signInTTL, opts.signIn)
+			mux.Handle("GET /sign-in", signIn)
+			mux.Handle("POST /sign-in", signIn)
+		}
 	}
 	srv := &http.Server{
 		Handler:           mux,
@@ -314,7 +332,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	logger.Info("serving events", "url", base+"/events", "channels", opts.channels.Names(),
 		"authenticated", opts.authenticate != nil)
 	if opts.demo {
-		logger.Info("serving demo page", "url", base+"/")
+		logger.Info("serving demo page", "url", base+"/", "signIn", opts.signIn != nil)
 	}
 
 	txs := make(chan *change.Transaction, 64)

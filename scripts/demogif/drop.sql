@@ -1,0 +1,2 @@
+DROP PUBLICATION IF EXISTS pgcurrent_demo;
+DROP SCHEMA IF EXISTS pgcurrent_demo CASCADE;

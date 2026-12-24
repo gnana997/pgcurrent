@@ -25,6 +25,19 @@
 </header>
 
 <main>
+  <section class="sign-in" id="sign-in" aria-labelledby="sign-in-title" hidden>
+    <h2 id="sign-in-title">Sign in to watch the stream</h2>
+    <p>This server checks tokens with pgcurrent's published development secret, so it signs you in as anyone you name.</p>
+    <div class="who" id="who"></div>
+    <form id="sign-in-form">
+      <label>
+        <span class="visually-hidden">Another name</span>
+        <input name="sub" placeholder="Another name" autocomplete="off" spellcheck="false" maxlength="64" required>
+      </label>
+      <button type="submit">Sign in</button>
+    </form>
+    <p class="sign-in-error" id="sign-in-error" role="alert" hidden></p>
+  </section>
   <div class="empty" id="empty">
     <p>Waiting for the first committed transaction.</p>
     <p>Insert, update or delete a row in a published table and it appears here.</p>

@@ -51,6 +51,12 @@ type JWTConfig struct {
 // configuration names another.
 const DefaultCookie = "pgcurrent_token"
 
+// DevelopmentSecret is the HS256 secret of pgcurrent's development setup.
+// It is published, so anyone can sign tokens with it: a server that uses it
+// lets anyone in as anyone, and may as well offer to sign them in (see
+// Authenticator.Sign).
+const DevelopmentSecret = "pgcurrent-development-secret-not-for-production"
+
 const (
 	// leeway is the clock difference allowed with the token's issuer when
 	// checking exp, nbf and iat.
@@ -80,10 +86,12 @@ var ErrNoToken = errors.New("no token")
 
 // Authenticator verifies the tokens of requests.
 type Authenticator struct {
-	parser *jwt.Parser
-	cookie string
-	secret []byte  // with HS256
-	keys   *keySet // with a key set
+	parser   *jwt.Parser
+	cookie   string
+	secret   []byte  // with HS256
+	keys     *keySet // with a key set
+	issuer   string  // required iss claim, if any
+	audience string  // required aud claim, if any
 }
 
 // New returns an Authenticator for cfg. getenv looks up environment
@@ -91,7 +99,7 @@ type Authenticator struct {
 // before New returns, so that a wrong URL is reported at startup; client
 // makes the requests, and nil means a client with a 10-second timeout.
 func New(ctx context.Context, cfg Config, getenv func(string) string, client *http.Client) (*Authenticator, error) {
-	a := &Authenticator{cookie: cfg.Cookie}
+	a := &Authenticator{cookie: cfg.Cookie, issuer: cfg.JWT.Issuer, audience: cfg.JWT.Audience}
 	if a.cookie == "" {
 		a.cookie = DefaultCookie
 	}
@@ -140,6 +148,39 @@ func New(ctx context.Context, cfg Config, getenv func(string) string, client *ht
 	}
 	a.parser = jwt.NewParser(opts...)
 	return a, nil
+}
+
+// Cookie returns the name of the cookie browsers send the token in.
+func (a *Authenticator) Cookie() string {
+	return a.cookie
+}
+
+// Development reports whether a verifies tokens signed with
+// DevelopmentSecret, which anyone can sign.
+func (a *Authenticator) Development() bool {
+	return a.keys == nil && string(a.secret) == DevelopmentSecret
+}
+
+// ErrNotDevelopment reports a token asked of an Authenticator that does
+// not use DevelopmentSecret.
+var ErrNotDevelopment = errors.New("tokens are signed here only with the development secret")
+
+// Sign returns a token for subject sub, valid for ttl, that a accepts. It
+// signs only with DevelopmentSecret, which anyone can sign with anyway:
+// with any other secret, tokens must come from where the secret is kept.
+func (a *Authenticator) Sign(sub string, ttl time.Duration) (string, error) {
+	if !a.Development() {
+		return "", ErrNotDevelopment
+	}
+	now := time.Now()
+	claims := jwt.MapClaims{"sub": sub, "iat": now.Unix(), "exp": now.Add(ttl).Unix()}
+	if a.issuer != "" {
+		claims["iss"] = a.issuer
+	}
+	if a.audience != "" {
+		claims["aud"] = a.audience
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(a.secret)
 }
 
 // checkKeySetURL requires HTTPS, except on the loopback interface: keys

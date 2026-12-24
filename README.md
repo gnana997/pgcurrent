@@ -3,6 +3,8 @@
 Stream PostgreSQL changes to browsers and services in real time over
 Server-Sent Events, built on PostgreSQL logical replication.
 
+![Two browsers, signed in as alice and bob, each show only their own orders: an order inserted for alice appears on her page, is updated there, and moves to bob's page when it is given to him.](docs/demo.gif)
+
 > **Status:** early development. Not ready for production use; APIs and
 > configuration will change.
 
@@ -25,15 +27,16 @@ Open http://127.0.0.1:8080/ to watch the changes arrive in a browser, or
 with `ARGS`, e.g. `make run ARGS="-stdout -v"`. Logs go to stderr.
 
 The development configuration authenticates clients with tokens signed
-with a development secret, which `make` sets. Its `my_orders` channel sends
-each user only their own orders. To watch it as two users side by side,
-sign one in on `localhost` and the other on `127.0.0.1` (browsers keep
-separate cookies for each), by opening the links these print:
+with the published development secret, which `make` sets. Since anyone can
+sign tokens with it, the demo page offers to sign you in as anyone you
+name, and pgcurrent warns at startup that it is in use. Its `my_orders`
+channel sends each user only their own orders. To watch it as two users
+side by side, open the page on `localhost` and on `127.0.0.1` (browsers
+keep separate cookies for each), and sign in as alice on one and bob on
+the other:
 
-```bash
-make token SUB=alice URL='http://localhost:8080/?channels=my_orders'
-make token SUB=bob   URL='http://127.0.0.1:8080/?channels=my_orders'
-```
+- http://localhost:8080/?channels=my_orders
+- http://127.0.0.1:8080/?channels=my_orders
 
 Then move an order from one user to the other, and it leaves one page and
 appears on the other:
@@ -47,7 +50,7 @@ Other targets:
 | Target          | Description                                   |
 |-----------------|-----------------------------------------------|
 | `make psql`     | open a `psql` shell on the development database |
-| `make token`    | print a link that signs the demo page in as `SUB` (default `alice`) |
+| `make token`    | print a token for `SUB` (default `alice`), in a link that signs the demo page in |
 | `make db-reset` | delete the database volume and re-seed        |
 | `make db-down`  | stop the database                             |
 | `make build`    | build `bin/pgcurrent`                         |
@@ -57,6 +60,7 @@ Other targets:
 | `make bench`    | run benchmarks; `BENCH=IndexMatch` picks some, `ARGS="-count 10"` repeats them for `benchstat` |
 | `make loadtest` | load test with k6 against the development database (see [Performance](docs/performance.md#running-the-tests)) |
 | `make charts`   | draw the performance charts from the load tests' results |
+| `make demo-gif` | record `docs/demo.gif`, the demo above (needs Chrome and `ffmpeg`) |
 | `make lint`     | run `go vet` and `golangci-lint`              |
 
 The development database runs PostgreSQL 17. To use another version, recreate
@@ -214,7 +218,10 @@ fetch fails, the keys already fetched stay in use.
 Instead of `jwks_url`, `hs256_secret_env` names an environment variable
 holding a shared secret of at least 32 bytes, for tokens signed with HS256.
 Anyone with the secret can sign tokens, so it suits development and
-services that already share one.
+services that already share one. With the development setup's published
+secret, which anyone can sign with, pgcurrent warns at startup and the demo
+page signs browsers in as whoever they name: use a secret of your own
+anywhere but your own machine.
 
 A token must have an `exp` claim, and is accepted 30 seconds either side of
 `exp` and `nbf`, for clock skew. The client sends it:

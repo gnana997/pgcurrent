@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -111,13 +112,20 @@ func TestBaseURL(t *testing.T) {
 func TestServeDemoPage(t *testing.T) {
 	t.Parallel()
 
+	sign := func(sub string, _ time.Duration) (string, error) { return "token-for-" + sub, nil }
 	for _, tc := range []struct {
-		demo bool
-		want int
+		demo       bool
+		signIn     func(string, time.Duration) (string, error)
+		wantPage   int
+		wantSignIn int
 	}{
-		{demo: true, want: http.StatusOK},
-		{demo: false, want: http.StatusNotFound},
+		{demo: true, signIn: sign, wantPage: http.StatusOK, wantSignIn: http.StatusNoContent},
+		// Without the development secret, there is no sign-in: the page's
+		// handler answers for every other path.
+		{demo: true, wantPage: http.StatusOK, wantSignIn: http.StatusNotFound},
+		{demo: false, signIn: sign, wantPage: http.StatusNotFound, wantSignIn: http.StatusNotFound},
 	} {
+		name := fmt.Sprintf("demo=%v signIn=%v", tc.demo, tc.signIn != nil)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("listen: %v", err)
@@ -127,23 +135,39 @@ func TestServeDemoPage(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		served := make(chan error, 1)
 		go func() {
-			served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil, options{channels: channels, dbURL: dbURL, demo: tc.demo})
+			served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil,
+				options{channels: channels, dbURL: dbURL, demo: tc.demo, signIn: tc.signIn, cookie: "session"})
 		}()
 
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + ln.Addr().String() + "/")
-		if err != nil {
-			t.Fatalf("demo=%v: GET /: %v", tc.demo, err)
+		client := &http.Client{Timeout: 2 * time.Second}
+		base := "http://" + ln.Addr().String()
+		for path, want := range map[string]int{"/": tc.wantPage, "/sign-in": tc.wantSignIn} {
+			resp, err := client.Get(base + path)
+			if err != nil {
+				t.Fatalf("%s: GET %s: %v", name, path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Errorf("%s: GET %s status = %d, want %d", name, path, resp.StatusCode, want)
+			}
 		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != tc.want {
-			t.Errorf("demo=%v: GET / status = %d, want %d", tc.demo, resp.StatusCode, tc.want)
+		if tc.demo && tc.signIn != nil {
+			resp, err := client.PostForm(base+"/sign-in", url.Values{"sub": {"alice"}})
+			if err != nil {
+				t.Fatalf("%s: POST /sign-in: %v", name, err)
+			}
+			_ = resp.Body.Close()
+			if c := resp.Cookies(); resp.StatusCode != http.StatusNoContent || len(c) != 1 ||
+				c[0].Name != "session" || c[0].Value != "token-for-alice" || c[0].Secure {
+				t.Errorf("%s: POST /sign-in = %d with cookies %v, want 204 and session=token-for-alice", name, resp.StatusCode, c)
+			}
 		}
 
 		cancel()
 		select {
 		case <-served:
 		case <-time.After(5 * time.Second):
-			t.Fatalf("demo=%v: serve did not return within 5s of cancel", tc.demo)
+			t.Fatalf("%s: serve did not return within 5s of cancel", name)
 		}
 	}
 }
@@ -823,12 +847,17 @@ func TestServeIntegration(t *testing.T) {
 
 	// A publication of its own, without the status column: if serve
 	// streamed from the default publication instead, status would appear.
+	// It publishes only inserts: a column list that leaves out part of the
+	// replica identity makes Postgres refuse every update and delete of the
+	// table while the publication exists, those of tests running alongside
+	// included.
 	publication := fmt.Sprintf("pgcurrent_serve_test_%d", suffix)
 	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if _, err := admin.Exec(ctx, "CREATE PUBLICATION "+publication+" FOR TABLE orders (id, user_id, item, amount)"); err != nil {
+	if _, err := admin.Exec(ctx, "CREATE PUBLICATION "+publication+
+		" FOR TABLE orders (id, user_id, item, amount) WITH (publish = 'insert')"); err != nil {
 		t.Fatalf("create publication: %v", err)
 	}
 	t.Cleanup(func() {

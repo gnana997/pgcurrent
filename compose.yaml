@@ -1,6 +1,6 @@
 # pgcurrent with a development database.
 #   docker compose up  start Postgres, then pgcurrent, with its demo page on
-#                      http://localhost:8080/ (make token prints a sign-in link)
+#                      http://localhost:8080/, which signs you in as anyone
 #   make db-up         start Postgres only, for make run and the tests
 #   make db-reset      wipe the data volume and re-seed
 # pgcurrent here and make run both use port 8080 and the slot "pgcurrent",
@@ -50,7 +50,8 @@ services:
     environment:
       PGCURRENT_DB: postgres://pgcurrent:pgcurrent@postgres:5432/app?sslmode=disable
       PGCURRENT_CONFIG: /etc/pgcurrent/pgcurrent.yaml
-      # The secret development tokens are signed with (make token). For
+      # The secret development tokens are signed with: published, so the
+      # demo page signs browsers in as anyone, and pgcurrent warns. For
       # development only: never use it anywhere else.
       PGCURRENT_JWT_SECRET: ${PGCURRENT_JWT_SECRET:-pgcurrent-development-secret-not-for-production}
     volumes:

@@ -79,6 +79,12 @@ body {
 
 .user strong { color: var(--ink); font-weight: 600; }
 
+.sign-out {
+  margin-left: 0.6rem;
+  padding: 0.1rem 0.55rem;
+  font-size: 0.875rem;
+}
+
 .status::before {
   content: "";
   display: inline-block;
@@ -134,6 +140,37 @@ main { padding: 1.5rem 1.5rem 4rem; }
 
 .empty p,
 p.empty { margin-top: 0; margin-bottom: 0.25rem; }
+
+/* Sign-in, offered only with the development secret */
+
+.sign-in {
+  max-width: 34rem;
+  margin-left: calc(var(--rail) + 1.75rem);
+}
+
+.sign-in[hidden] { display: none; }
+
+.sign-in h2 {
+  margin: 0 0 0.25rem;
+  font-size: 1.0625rem;
+  font-weight: 650;
+}
+
+.sign-in p {
+  margin: 0 0 1rem;
+  color: var(--muted);
+}
+
+.sign-in .who,
+.sign-in form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.sign-in input { width: 12rem; }
+.sign-in p.sign-in-error { color: var(--delete); }
 .empty[hidden] { display: none; }
 
 .tx {
@@ -280,6 +317,6 @@ p.empty { margin-top: 0; margin-bottom: 0.25rem; }
     border-left: 3px solid var(--current); /* keep the line unbroken above each node */
   }
   .where .lsn { display: inline; margin-right: 0.75rem; }
-  .empty { margin-left: 0; }
+  .empty, .sign-in { margin-left: 0; }
   .values, .before, .note { margin-left: 0; }
 }

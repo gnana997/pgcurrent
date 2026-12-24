@@ -1,0 +1,11 @@
+# The demo's channel: each user's own orders, from schema.sql.
+auth:
+  jwt:
+    hs256_secret_env: PGCURRENT_JWT_SECRET
+
+channels:
+  my_orders:
+    table: pgcurrent_demo.orders
+    columns: [id, item, status, amount]
+    filter:
+      user_id: { claim: sub }

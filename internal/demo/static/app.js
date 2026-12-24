@@ -226,13 +226,79 @@ function signedInAs() {
   }
 }
 
+// signOut removes the token cookie and starts again, signed out.
+function signOut() {
+  document.cookie = TOKEN_COOKIE + "=; Path=/; Max-Age=0; SameSite=Strict";
+  location.reload();
+}
+
+// Names offered on the sign-in panel: the users of the development data.
+const SIGN_IN_NAMES = ["alice", "bob", "carol"];
+
+// signInOffered reports whether the server signs browsers in, as it does
+// only with the published development secret.
+async function signInOffered() {
+  try {
+    return (await fetch("sign-in", { cache: "no-store" })).status === 204;
+  } catch {
+    return false;
+  }
+}
+
+// signInAs asks the server to sign this browser in as sub: it sets the
+// token cookie, and the page starts again.
+async function signInAs(sub) {
+  const errorEl = document.getElementById("sign-in-error");
+  errorEl.hidden = true;
+  let response;
+  try {
+    response = await fetch("sign-in", { method: "POST", body: new URLSearchParams({ sub }) });
+  } catch {
+    response = null;
+  }
+  if (response !== null && response.ok) {
+    location.reload();
+    return;
+  }
+  errorEl.textContent = response === null
+    ? "Could not reach the server to sign in."
+    : "Could not sign in: " + (await response.text()).trim();
+  errorEl.hidden = false;
+}
+
+function showSignIn() {
+  const whoEl = document.getElementById("who");
+  for (const name of SIGN_IN_NAMES) {
+    const button = el("button", "", "Sign in as " + name);
+    button.type = "button";
+    button.addEventListener("click", () => signInAs(name));
+    whoEl.append(button);
+  }
+  document.getElementById("sign-in-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    signInAs(new FormData(event.target).get("sub").trim());
+  });
+  emptyEl.hidden = true;
+  document.getElementById("sign-in").hidden = false;
+}
+
 signIn();
 const user = signedInAs();
 if (user !== null) {
   const userEl = document.getElementById("user");
-  userEl.append("Signed in as ", el("strong", "", user));
+  const signOutEl = el("button", "sign-out", "Sign out");
+  signOutEl.type = "button";
+  signOutEl.addEventListener("click", signOut);
+  userEl.append("Signed in as ", el("strong", "", user), signOutEl);
   userEl.hidden = false;
 }
+
+// With the development secret, a browser not yet signed in is offered to.
+let canSignIn = false;
+const offered = signInOffered().then((ok) => {
+  canSignIn = ok;
+  if (ok && user === null) showSignIn();
+});
 
 // The page's own query, such as ?channels=my_orders, chooses the channels.
 const source = new EventSource("events" + location.search);
@@ -246,9 +312,16 @@ source.onopen = () => {
   setStatus("live", "Live");
 };
 
-source.onerror = () => {
+source.onerror = async () => {
   if (source.readyState === EventSource.CLOSED) {
-    setStatus("closed", "Disconnected. The server stopped or refused the stream: reload to reconnect, or sign in again if your token expired.");
+    await offered;
+    if (user === null && canSignIn) {
+      setStatus("closed", "Not signed in");
+    } else if (user === null) {
+      setStatus("closed", "Disconnected. The server stopped or refused the stream: if it needs a token, open this page with a link that carries one, ending in #token=…");
+    } else {
+      setStatus("closed", "Disconnected. The server stopped or refused the stream: reload to reconnect, or sign in again if your token expired.");
+    }
   } else {
     setStatus("reconnecting", "Reconnecting");
   }

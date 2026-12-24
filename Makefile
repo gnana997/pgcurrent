@@ -1,4 +1,4 @@
-.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench loadtest charts lint changes
+.PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench loadtest charts demo-gif lint changes
 
 db-up:            ## start Postgres and wait until healthy
 	docker compose up -d --wait postgres
@@ -55,9 +55,14 @@ RESULTS ?= docs/performance/data
 charts:           ## draw docs/performance/*.svg from the runs in RESULTS (all/ and mine/)
 	go run ./loadtest/chart -results '$(RESULTS)' -out docs/performance
 
+demo-gif: db-up build  ## record docs/demo.gif (needs Chrome and ffmpeg)
+	go -C scripts/demogif run . -pgcurrent '$(CURDIR)/bin/pgcurrent' -out '$(CURDIR)/docs/demo.gif'
+
 lint:
 	go vet ./...
 	golangci-lint run ./...
+	go -C scripts/demogif vet ./...
+	cd scripts/demogif && golangci-lint run ./...
 
 changes:          ## generate a known sequence of changes (run while pgcurrent runs)
 	./scripts/changes.sh
