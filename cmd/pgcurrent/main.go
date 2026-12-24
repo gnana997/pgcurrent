@@ -218,25 +218,43 @@ func run(ctx context.Context, logger *slog.Logger, opts options) error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	if opts.channels, err = checkChannels(ctx, opts.dbURL, opts.publication, opts.channels); err != nil {
+	if opts.channels, err = checkDatabase(ctx, logger, opts); err != nil {
 		_ = ln.Close()
-		return fmt.Errorf("check channels: %w", err)
+		return err
 	}
 	return serve(ctx, logger, ln, tlsConfig, opts)
 }
 
-// checkChannels verifies the channels against the database, over a
-// connection of its own that is closed before streaming starts, and returns
-// them with their tables' primary keys.
-func checkChannels(ctx context.Context, dbURL, publication string, channels *channel.Set) (*channel.Set, error) {
+// checkDatabase checks the server's settings, logging a warning for those
+// that put it at risk, and verifies the channels against the database. It
+// does so over a connection of its own that is closed before streaming
+// starts, and returns the channels with their tables' primary keys.
+func checkDatabase(ctx context.Context, logger *slog.Logger, opts options) (*channel.Set, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, dbURL)
+	conn, err := pgx.Connect(ctx, opts.dbURL)
 	if err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
+		return nil, fmt.Errorf("check database: connect: %w", err)
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
-	return channel.Check(ctx, conn, publication, channels)
+
+	settings, err := readServerSettings(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("check database: %w", err)
+	}
+	warning, err := settings.check(opts.temporarySlot)
+	if err != nil {
+		return nil, fmt.Errorf("check database: %w", err)
+	}
+	if warning != "" {
+		logger.Warn(warning)
+	}
+
+	channels, err := channel.Check(ctx, conn, opts.publication, opts.channels)
+	if err != nil {
+		return nil, fmt.Errorf("check channels: %w", err)
+	}
+	return channels, nil
 }
 
 // loadTLS returns the TLS configuration for serving HTTPS with the given

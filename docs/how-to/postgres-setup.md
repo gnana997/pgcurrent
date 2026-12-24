@@ -16,7 +16,11 @@ ALTER SYSTEM SET wal_level = logical;
 ```
 
 `wal_level` takes effect only after PostgreSQL restarts. Check it after the
-restart with `SHOW wal_level;`.
+restart with `SHOW wal_level;`. Until then, pgcurrent refuses to start:
+
+```
+check database: wal_level is "replica", and logical replication needs "logical": set wal_level = logical and restart PostgreSQL
+```
 
 Each running pgcurrent uses one replication slot and one WAL sender
 process. The defaults, 10 of each (`max_replication_slots` and
@@ -32,6 +36,12 @@ stopped for long enough fills the server's disk. Set one:
 ```sql
 ALTER SYSTEM SET max_slot_wal_keep_size = '10GB';
 SELECT pg_reload_conf();
+```
+
+Without a limit, pgcurrent warns at startup:
+
+```
+max_slot_wal_keep_size is -1, so PostgreSQL keeps all WAL for the slot while pgcurrent is stopped or behind, until its disk is full: set a limit, as with ALTER SYSTEM SET max_slot_wal_keep_size = '10GB' and SELECT pg_reload_conf()
 ```
 
 Choose a size the disk can spare, and that covers the longest pgcurrent may

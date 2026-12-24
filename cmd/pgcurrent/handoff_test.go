@@ -214,7 +214,8 @@ channels:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if channels, err = checkChannels(ctx, dsn, h.table, channels); err != nil {
+	if channels, err = checkDatabase(ctx, slog.New(slog.DiscardHandler),
+		options{dbURL: dsn, publication: h.table, channels: channels}); err != nil {
 		t.Fatal(err)
 	}
 

@@ -167,7 +167,6 @@ no change for a while, an event with only an ID moves its place forward:
 
 ```
 id: 0/1D7A2F0.9472a584faa0b692
-
 ```
 
 `EventSource` takes the ID without dispatching an event.

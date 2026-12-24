@@ -7,7 +7,7 @@ What to check before pgcurrent serves real users. Each item links to how.
 - [ ] `wal_level` is `logical`.
       ([Set up PostgreSQL](postgres-setup.md#turn-on-logical-replication))
 - [ ] `max_slot_wal_keep_size` is set, so a stopped pgcurrent cannot fill
-      the disk with WAL.
+      the disk with WAL; pgcurrent warns at startup when it is not.
       ([Limit the WAL its slot can keep](postgres-setup.md#limit-the-wal-its-slot-can-keep))
 - [ ] pgcurrent connects as its own role, with `REPLICATION` and `SELECT`
       on its tables only: not a superuser, and not your application's role.
