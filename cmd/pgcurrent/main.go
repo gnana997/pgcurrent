@@ -54,8 +54,9 @@ const (
 	heartbeat = 15 * time.Second
 	// defaultSnapshotConns is the default for -snapshot-conns.
 	defaultSnapshotConns = 4
-	// shutdownTimeout bounds how long open connections get to finish.
-	shutdownTimeout = 5 * time.Second
+	// defaultShutdownTimeout bounds how long streams get to end once the
+	// server stops: long enough to send each client its last position.
+	defaultShutdownTimeout = 5 * time.Second
 )
 
 func main() {
@@ -134,11 +135,16 @@ type options struct {
 	// missed. Zero transactions keeps none: clients start over.
 	resumeTransactions int
 	resumeWindow       time.Duration
-	tlsCert            string              // certificate file; HTTPS is served when set
-	tlsKey             string              // private key file for tlsCert
-	demo               bool                // serve the demo page at /
-	stdout             io.Writer           // if not nil, each transaction is also written here as one line of JSON
-	getenv             func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
+	// shutdownTimeout bounds how long streams get to end once the server
+	// stops; those still open are then closed. Zero means
+	// defaultShutdownTimeout.
+	shutdownTimeout time.Duration
+
+	tlsCert string              // certificate file; HTTPS is served when set
+	tlsKey  string              // private key file for tlsCert
+	demo    bool                // serve the demo page at /
+	stdout  io.Writer           // if not nil, each transaction is also written here as one line of JSON
+	getenv  func(string) string // looks up environment variables named in the configuration; nil means os.Getenv
 
 	// Set by run from the configuration.
 	channels     *channel.Set      // the channels clients can subscribe to, with their tables' keys
@@ -347,9 +353,20 @@ loop:
 	// Close every stream, then the server.
 	close(hubIn)
 	<-hubDone
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	timeout := cmp.Or(opts.shutdownTimeout, defaultShutdownTimeout)
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
 	defer cancelShutdown()
-	if err := srv.Shutdown(shutdownCtx); err != nil && httpErr == nil {
+	switch err := srv.Shutdown(shutdownCtx); {
+	case errors.Is(err, context.DeadlineExceeded):
+		// A client that does not read holds its stream open until a
+		// write to it times out, and a connection that has sent no
+		// request yet (browsers open some ahead of need) counts as idle
+		// only once it is 5 seconds old. Replication has already
+		// stopped, so no client loses anything: as any client whose
+		// connection drops, it resumes or starts over once it reconnects.
+		logger.Warn("closing connections still open", "timeout", timeout)
+		_ = srv.Close()
+	case err != nil && httpErr == nil:
 		httpErr = fmt.Errorf("http shutdown: %w", err)
 	}
 

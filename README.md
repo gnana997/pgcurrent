@@ -533,7 +533,9 @@ it creates on its first run. The slot records how far pgcurrent got: when
 pgcurrent stops, it records its final position, and when it starts again,
 it continues from there, so changes made while it was stopped are delivered
 too. Only one pgcurrent at a time can stream from a slot; give each
-instance its own with `-slot`.
+instance its own with `-slot`. A slot in use is often still held by the
+previous run for a moment after it stopped, so pgcurrent waits up to 10
+seconds for it before giving up.
 
 While pgcurrent is stopped, PostgreSQL keeps all WAL written since, so that
 pgcurrent can catch up. Set `max_slot_wal_keep_size` to bound it: past that

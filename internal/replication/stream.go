@@ -34,6 +34,12 @@ const outputPlugin = "pgoutput"
 // streaming stops.
 const finalTimeout = 2 * time.Second
 
+// slotReleaseWait is how long Stream waits for a slot in use to be let
+// go before it gives up. The server process that streamed from the slot
+// last lets it go shortly after its connection ends, and a restart can be
+// quicker. A variable, so that tests can shorten it.
+var slotReleaseWait = 10 * time.Second
+
 // slotNameRe matches valid replication slot names: lower-case letters,
 // digits and underscores, at most 63 bytes (NAMEDATALEN - 1).
 var slotNameRe = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
@@ -160,6 +166,17 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 func openSlot(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn, cfg Config, database string) (pglogrepl.LSN, error) {
 	if !cfg.Temporary {
 		info, found, err := findSlot(ctx, conn, cfg.SlotName)
+		if err == nil && found && info.activePID != 0 {
+			logger.Info("slot in use: waiting for it to be let go", "slot", cfg.SlotName, "pid", info.activePID)
+		}
+		for deadline := time.Now().Add(slotReleaseWait); err == nil && found && info.activePID != 0 && time.Now().Before(deadline); {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+			info, found, err = findSlot(ctx, conn, cfg.SlotName)
+		}
 		if err != nil {
 			return 0, err
 		}

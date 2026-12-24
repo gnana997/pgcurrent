@@ -34,7 +34,8 @@ import (
 // up with exactly the rows it may see, and that no event ever repeats or
 // skips a change: while writers commit, hold transactions open across
 // snapshots and roll them back, move rows between users, change keys and
-// truncate, clients connect, and reconnect as browsers do.
+// truncate, clients connect, and reconnect as browsers do, and pgcurrent
+// stops, cleanly or as if it crashed, and starts again from its slot.
 //
 // Each run of the property works on rows of its own run number, which
 // every channel filters by, so runs share one server. make handoff-test
@@ -46,7 +47,10 @@ func TestHandoffProperty(t *testing.T) {
 	}
 	env := startHandoff(t, dsn)
 	rapid.Check(t, env.check)
-	t.Logf("reconnections with an ID: %d resumed, %d started over", env.resumed.Load(), env.restarted.Load())
+	t.Logf("reconnections with an ID: %d resumed, %d started over",
+		env.reconnected.resumed.Load(), env.reconnected.startedOver.Load())
+	t.Logf("pgcurrent stopped %d times (%d closing connections still open) and crashed %d times; reconnections after: %d resumed, %d started over",
+		env.stops.Load(), env.log.closedLate.Load(), env.crashes.Load(), env.afterRestart.resumed.Load(), env.afterRestart.startedOver.Load())
 	t.Logf("clients that fell behind: %d caught up, %d started over, %d had their stream ended",
 		env.log.caughtUp.Load(), env.log.startedOver.Load(), env.ended.Load())
 }
@@ -60,19 +64,42 @@ const bigValue = "(SELECT string_agg(md5(random()::text), '') FROM generate_seri
 // handoff is the server, and the table it serves, that the property runs
 // against.
 type handoff struct {
-	dsn, table, url string
-	writer          *pgx.Conn    // commits transactions at once
-	holders         [2]*pgx.Conn // hold transactions open
-	runs            atomic.Int64
-	ids             atomic.Int64
-	ln              *gatedListener // the server's, to pause its writes to a client
-	// Of the connections made with a Last-Event-ID, those that resumed
-	// and those that started over with a snapshot.
-	resumed, restarted atomic.Int64
-	// Streams the server ended, and that the client reopened.
+	dsn, table string
+	opts       options
+	writer     *pgx.Conn    // commits transactions at once
+	holders    [2]*pgx.Conn // hold transactions open
+	runs       atomic.Int64
+	ids        atomic.Int64
+
+	// The server, while it runs. Only the history's goroutine starts and
+	// stops it.
+	addr, url string         // kept across restarts
+	ln        *gatedListener // the server's, to pause its writes to a client
+	cancel    context.CancelFunc
+	served    chan error // nil while the server is stopped
+
+	// Times the server stopped cleanly, and crashed. Clients compare
+	// their sum to tell whether a restart ended their stream.
+	stops, crashes atomic.Int64
+	// Connections made with a Last-Event-ID, to the server that sent it,
+	// or to one started since.
+	reconnected, afterRestart resumes
+	// Streams the server ended, and that the client reopened, other than
+	// by stopping.
 	ended atomic.Int64
 	log   logBuffer // the server's log, for failure messages
 	steps []string  // what the current run did, for failure messages
+}
+
+// resumes counts connections made with a Last-Event-ID: those that
+// resumed, and those that started over with a snapshot.
+type resumes struct {
+	resumed, startedOver atomic.Int64
+}
+
+// restarts returns how many times the server has stopped.
+func (h *handoff) restarts() int64 {
+	return h.stops.Load() + h.crashes.Load()
 }
 
 // logBuffer collects log lines.
@@ -81,9 +108,18 @@ type logBuffer struct {
 	lines []string
 	// Clients that fell behind, and caught up or started over.
 	caughtUp, startedOver atomic.Int64
+	// Times replication started, and stops that closed connections still
+	// open.
+	streaming, closedLate atomic.Int64
 }
 
 func (b *logBuffer) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("streaming started")) {
+		b.streaming.Add(1)
+	}
+	if bytes.Contains(p, []byte("closing connections still open")) {
+		b.closedLate.Add(1)
+	}
 	if bytes.Contains(p, []byte("fell behind: catching up")) {
 		b.caughtUp.Add(1)
 	}
@@ -111,7 +147,7 @@ func (h *handoff) step(format string, args ...any) {
 }
 
 func startHandoff(t *testing.T, dsn string) *handoff {
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx := t.Context()
 	h := &handoff{dsn: dsn, table: fmt.Sprintf("handoff_test_%d", time.Now().UnixNano())}
 	connect := func() *pgx.Conn {
 		conn, err := pgx.Connect(ctx, dsn)
@@ -162,34 +198,29 @@ channels:
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	h.opts = options{
+		dbURL:       dsn,
+		publication: h.table,
+		slot:        h.table, // permanent, so that a restarted server resumes
+		// Few, so that clients that reconnect both resume and, once
+		// what they missed is no longer kept, start over.
+		resumeTransactions: 2,
+		subscriberBuffer:   1,
+		// Short, as a client that does not read holds up a clean stop
+		// until then.
+		shutdownTimeout: 200 * time.Millisecond,
+		channels:        channels,
+		authenticate:    claimsFromHeaders,
 	}
-	h.ln = &gatedListener{Listener: ln, conns: map[string]*gatedConn{}}
-	ln = h.ln
-	h.url = "http://" + ln.Addr().String() + "/events"
-	served := make(chan error, 1)
-	go func() {
-		logger := slog.New(slog.NewTextHandler(&h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		served <- serve(ctx, logger, ln, nil, options{
-			dbURL:         dsn,
-			publication:   h.table,
-			slot:          h.table,
-			temporarySlot: true,
-			// Few, so that clients that reconnect both resume and, once
-			// what they missed is no longer kept, start over.
-			resumeTransactions: 2,
-			subscriberBuffer:   1,
-			channels:           channels,
-			authenticate:       claimsFromHeaders,
-		})
-	}()
+	h.addr = "127.0.0.1:0"
+	h.start(t)
 	t.Cleanup(func() {
-		cancel()
-		if err := <-served; !errors.Is(err, context.Canceled) {
-			t.Errorf("serve: %v", err)
+		if h.served != nil {
+			if err := h.stop(false); err != nil {
+				t.Error(err)
+			}
 		}
+		h.dropSlot(t)
 	})
 
 	// Rows committed before the replication slot exists are never
@@ -205,6 +236,106 @@ channels:
 		}
 	}
 	return h
+}
+
+// start starts the server, on the address it had before, if any, and
+// waits until it streams changes.
+func (h *handoff) start(t tb) {
+	t.Helper()
+	// The port is free once the server before has stopped, but a client
+	// may for a moment hold it as it connects to itself, which Dial then
+	// retries.
+	var ln net.Listener
+	var err error
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if ln, err = net.Listen("tcp", h.addr); err == nil || time.Since(start) > 5*time.Second {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	if h.url == "" { // clients read it
+		h.addr = ln.Addr().String()
+		h.url = "http://" + h.addr + "/events"
+	}
+	h.ln = &gatedListener{Listener: ln, conns: map[string]*gatedConn{}}
+
+	streaming := h.log.streaming.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	logger := slog.New(slog.NewTextHandler(&h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	go func() { served <- serve(ctx, logger, h.ln, nil, h.opts) }()
+	for start := time.Now(); h.log.streaming.Load() == streaming; {
+		select {
+		case err := <-served:
+			cancel()
+			t.Fatalf("serve: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		if time.Since(start) > 15*time.Second {
+			cancel()
+			<-served
+			t.Fatalf("not streaming within 15s")
+		}
+	}
+	h.cancel, h.served = cancel, served
+}
+
+// stop stops the server. If crash, it stops as if its process had died:
+// every client's connection is cut, without the events a server sends as
+// it stops, and so is its replication connection, before it reports the
+// position it has reached.
+func (h *handoff) stop(crash bool) error {
+	served := h.served
+	h.served = nil
+	defer h.cancel()
+	if !crash {
+		h.stops.Add(1)
+		h.cancel()
+		if err := <-served; !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("serve: %v", err)
+		}
+		return nil
+	}
+
+	h.crashes.Add(1)
+	h.ln.cut()
+	ctx := context.Background()
+	var pid *int
+	if err := h.writer.QueryRow(ctx, "SELECT active_pid FROM pg_replication_slots WHERE slot_name = $1", h.table).Scan(&pid); err != nil {
+		return fmt.Errorf("find the slot's server process: %v", err)
+	}
+	if pid == nil {
+		return errors.New("the slot is not in use")
+	}
+	if _, err := h.writer.Exec(ctx, "SELECT pg_terminate_backend($1)", *pid); err != nil {
+		return fmt.Errorf("end the slot's server process: %v", err)
+	}
+	select {
+	case err := <-served:
+		if err == nil || errors.Is(err, context.Canceled) {
+			return fmt.Errorf("serve returned %v once its replication connection ended", err)
+		}
+		return nil
+	case <-time.After(15 * time.Second):
+		h.cancel()
+		<-served
+		return errors.New("serve did not return within 15s of its replication connection ending")
+	}
+}
+
+// dropSlot drops the server's slot, once its server process has let it go.
+func (h *handoff) dropSlot(t *testing.T) {
+	ctx := context.Background()
+	for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(100 * time.Millisecond) {
+		var n int
+		if err := h.writer.QueryRow(ctx, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1", h.table).Scan(&n); err == nil && n == 0 {
+			return
+		}
+		_, _ = h.writer.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active", h.table)
+	}
+	t.Errorf("cannot drop slot %q", h.table)
 }
 
 // claimsFromHeaders authenticates test clients by the claims they state.
@@ -244,6 +375,9 @@ func (h *handoff) check(rt *rapid.T) {
 		if _, err := h.writer.Exec(ctx, "DELETE FROM "+h.table+" WHERE run = $1", run); err != nil {
 			rt.Errorf("delete the run's rows: %v", err)
 		}
+		if h.served == nil { // the run failed while the server was stopped
+			h.start(rt)
+		}
 	}()
 
 	exec := func(q pgx.Tx, sql string, args ...any) {
@@ -279,7 +413,7 @@ func (h *handoff) check(rt *rapid.T) {
 
 	steps := rapid.IntRange(1, 30).Draw(rt, "steps")
 	for range steps {
-		switch rapid.IntRange(0, 11).Draw(rt, "action") {
+		switch rapid.IntRange(0, 12).Draw(rt, "action") {
 		case 0, 1: // a client connects
 			if len(clients) < 4 {
 				chans := rapid.SliceOfNDistinct(rapid.SampledFrom([]string{"mine", "all"}), 1, 2, rapid.ID[string]).Draw(rt, "channels")
@@ -400,7 +534,22 @@ func (h *handoff) check(rt *rapid.T) {
 				clients[i].pause(clients[i].paused == nil)
 				h.step("client %d paused: %t", i, clients[i].paused != nil)
 			}
+		case 12: // pgcurrent stops, while what follows goes on, or starts again
+			if h.served == nil {
+				h.start(rt)
+				h.step("pgcurrent starts")
+			} else if rapid.IntRange(0, 2).Draw(rt, "stop") == 0 {
+				crash := rapid.Bool().Draw(rt, "crash")
+				if err := h.stop(crash); err != nil {
+					rt.Fatal(err)
+				}
+				h.step("pgcurrent stops, crashing: %t", crash)
+			}
 		}
+	}
+	if h.served == nil {
+		h.start(rt)
+		h.step("pgcurrent starts")
 	}
 	for w, hd := range holds {
 		if hd != nil {
@@ -484,6 +633,8 @@ type client struct {
 	// does not read. Only the history's goroutine pauses and resumes it.
 	paused *gatedConn
 	local  string // the address of the client's connection
+	// The server's restarts when the client last connected.
+	restarts int64
 
 	mu         sync.Mutex
 	rows       map[string]map[string]map[string]any // by channel, then key
@@ -507,12 +658,13 @@ func (h *handoff) connect(t tb, run int, sub string, channels []string) *client 
 }
 
 // open opens a stream, sending the ID of the last event received, as
-// EventSource does when it reconnects.
+// EventSource does when it reconnects. While the server is stopped, it
+// keeps trying, as EventSource does.
 func (c *client) open(t tb) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	resp, resuming, err := c.dial(ctx)
-	if err != nil {
+	resp, resumes, err := c.dial(ctx)
+	if err != nil && c.h.served != nil {
 		cancel()
 		t.Fatalf("%v", err)
 	}
@@ -521,31 +673,35 @@ func (c *client) open(t tb) {
 	go func() {
 		defer close(c.done)
 		for {
-			c.read(bufio.NewReader(resp.Body), resuming)
-			_ = resp.Body.Close()
-			if ctx.Err() != nil {
-				return
-			}
-			// The server ended the stream: reconnect, as EventSource does.
-			c.h.ended.Add(1)
-			for {
-				time.Sleep(10 * time.Millisecond)
-				if resp, resuming, err = c.dial(ctx); err == nil {
-					break
-				}
+			if err == nil {
+				c.read(bufio.NewReader(resp.Body), resumes)
+				_ = resp.Body.Close()
 				if ctx.Err() != nil {
 					return
 				}
+				// The server ended the stream: reconnect, as EventSource
+				// does.
+				c.mu.Lock()
+				restarted := c.restarts != c.h.restarts()
+				c.mu.Unlock()
+				if !restarted {
+					c.h.ended.Add(1)
+				}
+			} else if ctx.Err() != nil {
+				return
 			}
+			time.Sleep(10 * time.Millisecond)
+			resp, resumes, err = c.dial(ctx)
 		}
 	}()
 }
 
-// dial opens a stream, and reports whether it sent an ID to resume from.
-func (c *client) dial(ctx context.Context) (*http.Response, bool, error) {
+// dial opens a stream. If it sent an ID to resume from, it returns where
+// to count whether the stream resumed.
+func (c *client) dial(ctx context.Context) (*http.Response, *resumes, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.h.url+"?channels="+url.QueryEscape(strings.Join(c.channels, ",")), nil)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	req.Header.Set("X-Test-Sub", c.sub)
 	req.Header.Set("X-Test-Run", strconv.Itoa(c.run))
@@ -557,19 +713,28 @@ func (c *client) dial(ctx context.Context) (*http.Response, bool, error) {
 	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { local = info.Conn.LocalAddr().String() },
 	}))
+	restarts := c.h.restarts()
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("GET: %w", err)
+		return nil, nil, fmt.Errorf("GET: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, false, fmt.Errorf("GET: %s", resp.Status)
+		return nil, nil, fmt.Errorf("GET: %s", resp.Status)
 	}
 	c.mu.Lock()
-	c.local = local
+	defer c.mu.Unlock()
+	var counts *resumes
+	switch {
+	case lastID == "":
+	case restarts != c.restarts:
+		counts = &c.h.afterRestart
+	default:
+		counts = &c.h.reconnected
+	}
+	c.local, c.restarts = local, restarts
 	c.history = append(c.history, "connected from "+local+", Last-Event-ID "+lastID)
-	c.mu.Unlock()
-	return resp, lastID != "", nil
+	return resp, counts, nil
 }
 
 // pause stops the client reading, as a busy browser does, or has it read
@@ -614,9 +779,8 @@ func (c *client) sawChange() bool {
 // ID as EventSource does: an id field sets it, even to empty, for the event
 // and every later one without an id field, and it takes effect once the
 // event is complete, even an event without data.
-// resuming reports whether the client sent an ID, to count whether it
-// resumed.
-func (c *client) read(r *bufio.Reader, resuming bool) {
+// If the client sent an ID, counts counts whether the stream resumed.
+func (c *client) read(r *bufio.Reader, counts *resumes) {
 	id := c.lastEventID()
 	var name, data string
 	var hasID, hasData bool
@@ -630,13 +794,13 @@ func (c *client) read(r *bufio.Reader, resuming bool) {
 		value = strings.TrimPrefix(value, " ")
 		switch {
 		case line == "":
-			if resuming {
+			if counts != nil {
 				if name == "reset" && hasID && id == "" {
-					c.h.restarted.Add(1)
+					counts.startedOver.Add(1)
 				} else {
-					c.h.resumed.Add(1)
+					counts.resumed.Add(1)
 				}
-				resuming = false
+				counts = nil
 			}
 			c.mu.Lock()
 			c.lastID = id
@@ -831,23 +995,45 @@ func short(rows map[string]map[string]map[string]any) string {
 }
 
 // gatedListener is a listener whose connections' writes can be blocked,
-// as those to a client that does not read are.
+// as those to a client that does not read are, and cut, as those of a
+// server that crashes are.
 type gatedListener struct {
 	net.Listener
 	mu    sync.Mutex
 	conns map[string]*gatedConn // by remote address
+	cuts  bool                  // whether it cuts every connection
 }
 
 func (l *gatedListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		if l.cuts {
+			l.mu.Unlock()
+			_ = conn.Close()
+			continue
+		}
+		g := &gatedConn{Conn: conn, l: l}
+		l.conns[conn.RemoteAddr().String()] = g
+		l.mu.Unlock()
+		return g, nil
 	}
-	g := &gatedConn{Conn: conn, l: l}
+}
+
+// cut closes every connection, and every one accepted from now on, so that
+// nothing more reaches the clients.
+func (l *gatedListener) cut() {
 	l.mu.Lock()
-	l.conns[conn.RemoteAddr().String()] = g
+	l.cuts = true
+	conns := slices.Collect(maps.Values(l.conns))
 	l.mu.Unlock()
-	return g, nil
+	for _, c := range conns {
+		_ = c.Conn.Close()
+		c.gate(false) // a blocked write then fails
+	}
 }
 
 // conn returns the connection from addr, or nil if it is closed.

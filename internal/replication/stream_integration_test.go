@@ -351,7 +351,10 @@ func TestStreamResumesFromSlotIntegration(t *testing.T) {
 		}
 	}
 
-	// Only one Stream at a time can use the slot.
+	// Only one Stream at a time can use the slot: another waits, then
+	// gives up.
+	defer func(wait time.Duration) { slotReleaseWait = wait }(slotReleaseWait)
+	slotReleaseWait = time.Second
 	third := startStream(t, dsn, slot)
 	select {
 	case err := <-third.err:
