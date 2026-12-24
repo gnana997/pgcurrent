@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -887,6 +888,27 @@ func TestServeIntegration(t *testing.T) {
 	item := line[i : i+strings.IndexByte(line[i:], '"')]
 	if event != "insert" || !strings.Contains(line, `"channel":"orders","pk":{"id":"`) {
 		t.Errorf("event %q with %s, want an insert on orders with the row's key", event, line)
+	}
+
+	// Streaming, with this client, and the insert as the last transaction.
+	resp, err := http.Get("http://" + ln.Addr().String() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	var health struct {
+		Status          string
+		Clients         int
+		Slot            string
+		LastTransaction *struct{ LSN string } `json:"last_transaction"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&health)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || health.Status != statusStreaming || health.Clients != 1 ||
+		!strings.HasPrefix(health.Slot, "pgcurrent_test_") || health.LastTransaction == nil {
+		t.Errorf("/healthz: %d %+v, want 200, streaming, 1 client, the test's slot and a last transaction", resp.StatusCode, health)
 	}
 
 	cancel()

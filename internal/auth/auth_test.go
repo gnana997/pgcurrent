@@ -102,8 +102,9 @@ func TestHS256(t *testing.T) {
 			t.Errorf("%s: Authenticate: %v", name, err)
 			continue
 		}
-		if claims["sub"] != "alice" || !gotExp.Equal(exp) {
-			t.Errorf("%s: claims %v, expiry %v; want sub alice, expiry %v", name, claims, gotExp, exp)
+		// Accepted until exp plus the leeway, and so valid as long.
+		if want := exp.Add(leeway); claims["sub"] != "alice" || !gotExp.Equal(want) {
+			t.Errorf("%s: claims %v, expiry %v; want sub alice, expiry %v", name, claims, gotExp, want)
 		}
 		// Claims are as encoding/json decodes them, which filters expect.
 		if stores, _ := claims["stores"].([]any); len(stores) != 2 || stores[0] != float64(1) {
@@ -155,9 +156,12 @@ func TestRejectedTokens(t *testing.T) {
 	if _, _, err := a.Authenticate(bearer(hs(good()))); err != nil {
 		t.Fatalf("good token: %v", err)
 	}
-	// Within the leeway for clock differences.
-	if _, _, err := a.Authenticate(bearer(hs(with("exp", now.Add(-10*time.Second).Unix())))); err != nil {
+	// Within the leeway for clock differences, and valid for the rest of
+	// it: a stream must not be accepted only to end at once.
+	if _, until, err := a.Authenticate(bearer(hs(with("exp", now.Add(-10*time.Second).Unix())))); err != nil {
 		t.Errorf("token expired 10s ago, within the leeway: %v", err)
+	} else if left := time.Until(until); left < 15*time.Second || left > leeway {
+		t.Errorf("token expired 10s ago is valid for %v more, want about %v", left, leeway-10*time.Second)
 	}
 
 	for _, tc := range []struct {

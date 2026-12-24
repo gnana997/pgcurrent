@@ -79,8 +79,16 @@ tested with 15, 16, 17 and 18.
   step, and the stream with `curl`
 - [Stream your own table](docs/tutorials/your-own-table.md): your own
   PostgreSQL, channel and secret
+- How-to guides: [set up PostgreSQL](docs/how-to/postgres-setup.md),
+  [authenticate clients](docs/how-to/authentication.md),
+  [keep a page's rows up to date](docs/how-to/browser-client.md),
+  [serve it behind a reverse proxy](docs/how-to/reverse-proxy.md),
+  [deploy it](docs/how-to/deploy.md), and the
+  [production checklist](docs/how-to/production-checklist.md)
 - [Command line](docs/reference/cli.md): flags, HTTPS, and the transactions
   written to stdout
+- [Health endpoint](docs/reference/health.md): `GET /healthz`, for load
+  balancers and monitoring
 - [Configuration](docs/reference/configuration.md): channels, filters and
   authentication
 - [Events](docs/reference/events.md): the stream clients receive, and

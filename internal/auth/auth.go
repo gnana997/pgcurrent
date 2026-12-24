@@ -208,9 +208,12 @@ func isLoopback(host string) bool {
 }
 
 // Authenticate verifies the token of r, from its Authorization header or,
-// without one, its cookie, and returns the token's claims and expiry. The
-// token must be signed as configured, unexpired, and from the configured
-// issuer and for the configured audience, if any.
+// without one, its cookie, and returns the token's claims and the time it
+// stops being accepted: its exp, plus the leeway for clock differences. A
+// stream that ends then is refused when it reconnects with the same token,
+// rather than accepted and ended at once. The token must be signed as
+// configured, unexpired, and from the configured issuer and for the
+// configured audience, if any.
 func (a *Authenticator) Authenticate(r *http.Request) (channel.Claims, time.Time, error) {
 	raw, err := a.token(r)
 	if err != nil {
@@ -231,7 +234,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (channel.Claims, time.Time
 	if err != nil || exp == nil { // the parser requires exp: unreachable
 		return nil, time.Time{}, errors.New("invalid token: no expiry")
 	}
-	return channel.Claims(claims), exp.Time, nil
+	return channel.Claims(claims), exp.Add(leeway), nil
 }
 
 // token returns the token r carries: in an "Authorization: Bearer" header

@@ -298,8 +298,12 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 		close(hubDone)
 	}()
 
+	slot := cmp.Or(opts.slot, "pgcurrent")
+	status := newHealth(slot, h.Len)
+
 	mux := http.NewServeMux()
 	mux.Handle("GET /events", sse.Handler(logger, h, opts.channels, opts.authenticate, snapshots.Read, heartbeat))
+	mux.Handle("GET /healthz", status)
 	if opts.demo {
 		mux.Handle("GET /", demo.Handler())
 		if opts.signIn != nil {
@@ -335,7 +339,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	}()
 	base := baseURL(scheme, ln.Addr())
 	logger.Info("serving events", "url", base+"/events", "channels", opts.channels.Names(),
-		"authenticated", opts.authenticate != nil)
+		"authenticated", opts.authenticate != nil, "health", base+"/healthz")
 	if opts.demo {
 		logger.Info("serving demo page", "url", base+"/", "signIn", opts.signIn != nil)
 	}
@@ -351,6 +355,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 				Temporary:    opts.temporarySlot,
 				ReconnectMin: opts.reconnectMin,
 				ReconnectMax: opts.reconnectMax,
+				OnStreaming:  status.streaming,
 			}, txs)
 	}()
 
@@ -366,6 +371,7 @@ loop:
 			if !ok {
 				break loop // Stream has returned
 			}
+			status.transaction(tx)
 			if enc != nil && writeErr == nil && !tx.Progress() {
 				if err := enc.Encode(tx); err != nil {
 					writeErr = fmt.Errorf("write transaction: %w", err)

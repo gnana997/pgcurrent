@@ -44,7 +44,8 @@ pgcurrent -addr :8443 -tls-cert fullchain.pem -tls-key privkey.pem
 ```
 
 When a reverse proxy terminates TLS instead, run pgcurrent without these
-flags and have the proxy pass the stream through without buffering.
+flags and have the proxy pass the stream through without buffering: see
+[Serve pgcurrent behind a reverse proxy](../how-to/reverse-proxy.md).
 
 ## Transactions on stdout
 

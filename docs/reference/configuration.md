@@ -127,10 +127,12 @@ A token must have an `exp` claim, and is accepted 30 seconds either side of
   `Secure` and `SameSite=Strict` or `Lax`, on a domain pgcurrent shares
   with the page.
 
-When the token expires, pgcurrent ends the stream. `EventSource`
-reconnects, and with an expired token is refused with
+When the token expires, 30 seconds after `exp`, pgcurrent ends the stream.
+`EventSource` reconnects, and with the expired token is refused with
 `401 Unauthorized`, which ends it for good: refresh the cookie before
-`exp`, or reconnect with a new token.
+`exp`, or reconnect with a new token. A client that reconnects with a new
+token resumes where it left off, if its claims allow the same channels and
+filter values.
 
 | Status | When |
 |--------|------|

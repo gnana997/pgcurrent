@@ -240,12 +240,14 @@ To stream to your application's pages:
 - **Serve pgcurrent from your application's origin**, for example at
   `/events` behind the same reverse proxy, so pages reach it with
   `new EventSource("/events?channels=my_tasks")` and their cookie is sent.
-  pgcurrent does not answer cross-origin requests.
+  pgcurrent does not answer cross-origin requests. See
+  [Serve pgcurrent behind a reverse proxy](../how-to/reverse-proxy.md).
 - **Serve HTTPS**, and keep pgcurrent's port private: see
   [Command line](../reference/cli.md#https).
 
-[Events](../reference/events.md) has an example client that keeps a page's
-rows up to date.
+[Keep a page's rows up to date](../how-to/browser-client.md) has a small
+client for your pages, and
+[Authenticate clients](../how-to/authentication.md) covers tokens in depth.
 
 ## Clean up
 

@@ -83,6 +83,12 @@ type Config struct {
 	// after the connection is lost: it doubles from ReconnectMin after each
 	// failed attempt, up to ReconnectMax. Defaults 1s and 30s.
 	ReconnectMin, ReconnectMax time.Duration
+
+	// OnStreaming, if not nil, is called with true when streaming starts or
+	// resumes on a connection, and with false when that connection ends:
+	// lost, or closed as Stream stops. Stream calls it from its own
+	// goroutine and waits for it, so it must return promptly.
+	OnStreaming func(streaming bool)
 }
 
 func (c *Config) setDefaults() {
@@ -274,6 +280,10 @@ func (s *streamer) connect(ctx context.Context) (started bool, err error) {
 		s.logger.Info("streaming started", "from", start)
 	}
 	s.streamed = true
+	if s.cfg.OnStreaming != nil {
+		s.cfg.OnStreaming(true)
+		defer s.cfg.OnStreaming(false)
+	}
 
 	return true, classify(conn, receiveLoop(ctx, s.logger, conn, &s.pos, s.epoch, s.cfg.StatusInterval, s.out))
 }

@@ -17,13 +17,23 @@ import (
 
 // TestStreamReconnectsIntegration checks that Stream reconnects when its
 // connection is lost, and continues where it got: rows written before,
-// while and after the connection is lost each arrive exactly once.
+// while and after the connection is lost each arrive exactly once. It also
+// checks that OnStreaming follows the connection.
 func TestStreamReconnectsIntegration(t *testing.T) {
 	dsn := testDB(t)
 	db, slot, insert := reconnectFixture(t, dsn)
 
+	var (
+		mu        sync.Mutex
+		streaming []bool
+	)
 	s := startStreamWith(t, Config{DatabaseURL: dsn, SlotName: slot, StatusInterval: time.Second,
-		ReconnectMin: 10 * time.Millisecond, ReconnectMax: 50 * time.Millisecond})
+		ReconnectMin: 10 * time.Millisecond, ReconnectMax: 50 * time.Millisecond,
+		OnStreaming: func(on bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			streaming = append(streaming, on)
+		}})
 	if v := s.next(t); !v.Progress() {
 		t.Fatalf("first value is transaction %d, want a progress mark", v.XID)
 	}
@@ -49,6 +59,18 @@ func TestStreamReconnectsIntegration(t *testing.T) {
 		if n := seen.count(item + "-" + slot); n != 1 {
 			t.Errorf("row %q arrived %d times, want once", item, n)
 		}
+	}
+
+	// Streaming on the first connection, then off and on again for each one
+	// lost.
+	wantStreaming := []bool{true}
+	for range losses {
+		wantStreaming = append(wantStreaming, false, true)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(streaming, wantStreaming) {
+		t.Errorf("OnStreaming calls %v, want %v", streaming, wantStreaming)
 	}
 }
 

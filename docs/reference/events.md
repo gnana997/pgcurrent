@@ -121,6 +121,9 @@ events.addEventListener("reset", (e) => {
 ```
 
 Named events reach only listeners for their name, never `onmessage`.
+[Keep a page's rows up to date](../how-to/browser-client.md) has a
+complete client, which also handles truncates, new rows after a
+reconnect, and refusals.
 
 When a stream is quiet, a `: ping` comment is sent every 15 seconds so that
 proxies keep the connection open; `EventSource` ignores comments.

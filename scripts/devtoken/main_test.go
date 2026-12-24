@@ -31,15 +31,16 @@ func TestSignVerifies(t *testing.T) {
 	}
 	r := httptest.NewRequest(http.MethodGet, "/events", nil)
 	r.AddCookie(&http.Cookie{Name: auth.DefaultCookie, Value: token})
-	claims, exp, err := a.Authenticate(r)
+	claims, _, err := a.Authenticate(r)
 	if err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
 	if claims["sub"] != "alice" || claims["team"] != "red" || len(claims["stores"].([]any)) != 2 {
 		t.Errorf("claims = %v", claims)
 	}
-	if d := time.Until(exp); d < 59*time.Minute || d > time.Hour {
-		t.Errorf("expires in %v, want an hour", d)
+	exp, ok := claims["exp"].(float64)
+	if d := time.Until(time.Unix(int64(exp), 0)); !ok || d < 59*time.Minute || d > time.Hour {
+		t.Errorf("exp = %v, %v from now; want an hour", claims["exp"], d)
 	}
 }
 
