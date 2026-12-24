@@ -28,6 +28,8 @@ one, and the columns must include it.
 
 At startup, pgcurrent checks each channel against the database:
 - its table is in the publication and has a primary key;
+- pgcurrent's role can use the table's schema and select from the table,
+  to read new clients' first rows;
 - its replica identity is `DEFAULT` or `FULL`, so deletes carry the key;
 - each of its columns is published.
 

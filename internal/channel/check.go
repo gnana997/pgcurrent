@@ -12,6 +12,10 @@ import (
 // publishedTable is what Check finds out about a published table.
 type publishedTable struct {
 	columns []string // published columns
+	// usable and readable are whether the role connected may use the
+	// table's schema and select from the table, as reading a new client's
+	// first rows needs.
+	usable, readable bool
 	Table
 }
 
@@ -20,13 +24,15 @@ var replicaIdentities = map[string]string{"d": "default", "f": "full", "i": "ind
 
 // Check verifies the channels against the database, and returns a copy of
 // s completed with what the database says about their tables (see
-// Set.WithTables). Each channel's table must be in the publication, and
-// each of its columns and filter columns must be published. Every problem
-// found is reported, not only the first.
+// Set.WithTables). Each channel's table must be in the publication and
+// readable by the role conn is connected as, and each of its columns and
+// filter columns must be published. Every problem found is reported, not
+// only the first.
 func Check(ctx context.Context, conn *pgx.Conn, publication string, s *Set) (*Set, error) {
 	var exists bool
+	var role string
 	err := conn.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, publication).Scan(&exists)
+		`SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1), current_user`, publication).Scan(&exists, &role)
 	if err != nil {
 		return nil, fmt.Errorf("check publication: %w", err)
 	}
@@ -46,6 +52,14 @@ func Check(ctx context.Context, conn *pgx.Conn, publication string, s *Set) (*Se
 		if !ok {
 			errs = append(errs, fmt.Errorf("channel %q: table %s is not in publication %q", c.Name, c.QualifiedTable(), publication))
 			continue
+		}
+		if !t.usable {
+			errs = append(errs, fmt.Errorf("channel %q: role %q cannot use schema %q of %s; grant it with GRANT USAGE ON SCHEMA %s TO %s",
+				c.Name, role, c.Schema, c.QualifiedTable(), pgx.Identifier{c.Schema}.Sanitize(), pgx.Identifier{role}.Sanitize()))
+		}
+		if !t.readable {
+			errs = append(errs, fmt.Errorf("channel %q: role %q cannot read %s; grant it with GRANT SELECT ON %s TO %s",
+				c.Name, role, c.QualifiedTable(), pgx.Identifier{c.Schema, c.Table}.Sanitize(), pgx.Identifier{role}.Sanitize()))
 		}
 		for _, col := range c.Columns {
 			if !slices.Contains(t.columns, col) {
@@ -73,6 +87,7 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 	// values may be stored out of line are arrays in the same order.
 	rows, err := conn.Query(ctx, `
 		SELECT pt.schemaname, pt.tablename, pt.attnames, c.relreplident::text,
+		       has_schema_privilege(ns.oid, 'USAGE'), has_table_privilege(c.oid, 'SELECT'),
 		       ARRAY(SELECT a.attname
 		             FROM pg_index i
 		             CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, n)
@@ -97,14 +112,17 @@ func publishedTables(ctx context.Context, conn *pgx.Conn, publication string) (m
 	}
 	tables := make(map[string]publishedTable)
 	var schema, table, identity string
+	var usable, readable bool
 	var published, pk, names, types []string
 	var outOfLine []bool
-	_, err = pgx.ForEachRow(rows, []any{&schema, &table, &published, &identity, &pk, &names, &types, &outOfLine}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&schema, &table, &published, &identity, &usable, &readable, &pk, &names, &types, &outOfLine}, func() error {
 		if len(names) != len(types) || len(names) != len(outOfLine) {
 			return fmt.Errorf("table %s.%s: %d column names, %d types, %d storage modes", schema, table, len(names), len(types), len(outOfLine))
 		}
 		t := publishedTable{
-			columns: slices.Clone(published),
+			columns:  slices.Clone(published),
+			usable:   usable,
+			readable: readable,
 			Table: Table{
 				PK:              slices.Clone(pk),
 				ReplicaIdentity: replicaIdentities[identity],

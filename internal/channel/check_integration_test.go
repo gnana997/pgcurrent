@@ -74,8 +74,44 @@ func TestCheckIntegration(t *testing.T) {
 		}
 	})
 
+	// A table in a schema of its own, and roles that may use neither, only
+	// the schema, or both, to check as with SET ROLE.
+	private := fmt.Sprintf("check_private_%d", suffix)
+	nobody := fmt.Sprintf("check_nobody_%d", suffix)
+	user := fmt.Sprintf("check_user_%d", suffix)
+	reader := fmt.Sprintf("check_reader_%d", suffix)
+	for _, stmt := range []string{
+		"CREATE SCHEMA " + private,
+		"CREATE TABLE " + private + ".items (id int PRIMARY KEY)",
+		"CREATE PUBLICATION " + private + " FOR TABLE " + private + ".items WITH (publish = 'insert')",
+		"CREATE ROLE " + nobody + " NOLOGIN",
+		"CREATE ROLE " + user + " NOLOGIN",
+		"CREATE ROLE " + reader + " NOLOGIN",
+		"GRANT USAGE ON SCHEMA " + private + " TO " + user + ", " + reader,
+		"GRANT SELECT ON " + private + ".items TO " + reader,
+	} {
+		if _, err := conn.Exec(t.Context(), stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, stmt := range []string{
+			"DROP PUBLICATION IF EXISTS " + private,
+			"DROP SCHEMA IF EXISTS " + private + " CASCADE",
+			"DROP ROLE IF EXISTS " + nobody,
+			"DROP ROLE IF EXISTS " + user,
+			"DROP ROLE IF EXISTS " + reader,
+		} {
+			if _, err := conn.Exec(context.Background(), stmt); err != nil {
+				t.Errorf("%s: %v", stmt, err)
+			}
+		}
+	})
+	items := "channels:\n  a:\n    table: " + private + ".items\n    columns: [id]\n"
+
 	for _, tc := range []struct {
 		name, publication, config string
+		role                      string   // to check as, if not the connection's
 		want                      []string // substrings of the error; none means no error
 		wantPK                    []string // when there is no error
 	}{
@@ -159,6 +195,21 @@ func TestCheckIntegration(t *testing.T) {
 			},
 		},
 		{
+			name: "role without the schema or the table", publication: private, config: items, role: nobody,
+			want: []string{
+				fmt.Sprintf(`channel "a": role %q cannot use schema %q of %s.items; grant it with GRANT USAGE ON SCHEMA "%s" TO "%s"`, nobody, private, private, private, nobody),
+				fmt.Sprintf(`channel "a": role %q cannot read %s.items; grant it with GRANT SELECT ON "%s"."items" TO "%s"`, nobody, private, private, nobody),
+			},
+		},
+		{
+			name: "role without the table", publication: private, config: items, role: user,
+			want: []string{fmt.Sprintf(`role %q cannot read %s.items`, user, private)},
+		},
+		{
+			name: "role that may read the table", publication: private, config: items, role: reader,
+			wantPK: []string{"id"},
+		},
+		{
 			name: "column outside the publication's column list", publication: narrow,
 			config: "channels:\n  a:\n    table: orders\n    columns: [id, status, item]\n",
 			want:   []string{`column "item" of public.orders does not exist or is not published`},
@@ -168,6 +219,16 @@ func TestCheckIntegration(t *testing.T) {
 			s, err := Parse(strings.NewReader(tc.config))
 			if err != nil {
 				t.Fatalf("Parse: %v", err)
+			}
+			if tc.role != "" {
+				if _, err := conn.Exec(t.Context(), "SET ROLE "+tc.role); err != nil {
+					t.Fatalf("set role: %v", err)
+				}
+				defer func() {
+					if _, err := conn.Exec(context.Background(), "RESET ROLE"); err != nil {
+						t.Errorf("reset role: %v", err)
+					}
+				}()
 			}
 			checked, err := Check(t.Context(), conn, tc.publication, s)
 			if len(tc.want) == 0 {

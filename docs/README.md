@@ -1,5 +1,16 @@
 # pgcurrent documentation
 
+## Tutorials
+
+Start here: each one takes you from nothing to a working stream.
+
+- [Quickstart](tutorials/quickstart.md): run pgcurrent with a sample
+  database, watch two users' orders change live, and read the stream with
+  `curl`
+- [Stream your own table](tutorials/your-own-table.md): set up your own
+  PostgreSQL, define a channel that sends each user their own rows, and
+  sign tokens with your own secret
+
 ## Reference
 
 Every setting, event and format, for looking things up.

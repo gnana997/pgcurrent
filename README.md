@@ -75,6 +75,10 @@ tested with 15, 16, 17 and 18.
 
 ## Documentation
 
+- [Quickstart](docs/tutorials/quickstart.md): the demo above, step by
+  step, and the stream with `curl`
+- [Stream your own table](docs/tutorials/your-own-table.md): your own
+  PostgreSQL, channel and secret
 - [Command line](docs/reference/cli.md): flags, HTTPS, and the transactions
   written to stdout
 - [Configuration](docs/reference/configuration.md): channels, filters and
