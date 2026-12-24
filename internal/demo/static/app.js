@@ -333,6 +333,16 @@ source.addEventListener("snapshot", (message) => {
   for (const { pk, row } of data.rows) addToSnapshot({ op: "row", channel: data.channel, pk, row });
 });
 
+// The server refuses a stream with more rows than it reads at once, and
+// would refuse it again: stop reconnecting.
+source.addEventListener("too-many-rows", (message) => {
+  source.close();
+  const data = parse(message);
+  const what = data === null ? "A channel" : `Channel ${data.channel}`;
+  const limit = data === null ? "" : ` (more than ${data.limit.toLocaleString()})`;
+  setStatus("closed", `${what} has too many rows for you${limit}. Choose fewer channels with ?channels=, or raise -snapshot-max-rows.`);
+});
+
 source.addEventListener("snapshot-end", () => {
   snapshot = null; // a reconnected stream starts a new one
   setStatus("live", "Live");

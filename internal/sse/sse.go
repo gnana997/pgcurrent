@@ -345,6 +345,20 @@ func writeChannelEvents(w io.Writer, name string, channels []string, clearID boo
 	return err
 }
 
+// writeTooManyRows writes the event that tells a client its stream ends,
+// as a channel has more rows for it than a snapshot reads.
+func writeTooManyRows(w io.Writer, e *snapshot.TooManyRowsError) error {
+	data, err := json.Marshal(struct {
+		Channel string `json:"channel"`
+		Limit   int    `json:"limit"`
+	}{e.Channel, e.Limit})
+	if err != nil {
+		return fmt.Errorf("%w: %w", errEncode, err)
+	}
+	_, err = fmt.Fprintf(w, "event: too-many-rows\ndata: %s\n\n", data)
+	return err
+}
+
 // writeID writes an event with only an ID, of position lsn: EventSource
 // takes the ID as the client's last, without dispatching an event.
 func writeID(w io.Writer, lsn change.LSN, fingerprint string) error {

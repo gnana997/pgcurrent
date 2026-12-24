@@ -481,6 +481,7 @@ type received struct {
 		PK      map[string]any `json:"pk"`
 		Row     map[string]any `json:"row"`
 		Rows    []snapshot.Row `json:"rows"`
+		Limit   int            `json:"limit"` // of too-many-rows
 		// CommitTime is set for changes, not for snapshot events or the
 		// resets that start a stream.
 		CommitTime string `json:"commit_time"`

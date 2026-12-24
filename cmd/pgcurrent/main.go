@@ -54,6 +54,8 @@ const (
 	heartbeat = 15 * time.Second
 	// defaultSnapshotConns is the default for -snapshot-conns.
 	defaultSnapshotConns = 4
+	// defaultSnapshotMaxRows is the default for -snapshot-max-rows.
+	defaultSnapshotMaxRows = 100000
 	// defaultShutdownTimeout bounds how long streams get to end once the
 	// server stops: long enough to send each client its last position.
 	defaultShutdownTimeout = 5 * time.Second
@@ -75,6 +77,8 @@ func main() {
 	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the replication slot, created if it does not exist")
 	flag.BoolVar(&opts.temporarySlot, "temporary-slot", false, "use a temporary replication slot, dropped when pgcurrent stops")
 	flag.IntVar(&opts.snapshotConns, "snapshot-conns", defaultSnapshotConns, "most database connections reading new clients' first rows at once")
+	flag.IntVar(&opts.snapshotMaxRows, "snapshot-max-rows", defaultSnapshotMaxRows,
+		"most rows of one channel a client starts with, held in memory until sent; a client with more is refused. 0 for no limit")
 	flag.IntVar(&opts.resumeTransactions, "resume-transactions", defaultResumeTransactions,
 		"most recent transactions kept for clients that reconnect, which then receive only what they missed; 0 to make them start over")
 	flag.DurationVar(&opts.resumeWindow, "resume-window", defaultResumeWindow,
@@ -85,6 +89,10 @@ func main() {
 	flag.Parse()
 	if opts.snapshotConns < 1 || opts.snapshotConns > math.MaxInt32 {
 		fmt.Fprintln(os.Stderr, "-snapshot-conns must be at least 1")
+		os.Exit(2)
+	}
+	if opts.snapshotMaxRows < 0 {
+		fmt.Fprintln(os.Stderr, "-snapshot-max-rows cannot be negative")
 		os.Exit(2)
 	}
 	if opts.resumeTransactions < 0 || opts.resumeWindow < 0 {
@@ -127,6 +135,9 @@ type options struct {
 	// clients beyond that wait their turn, so many connecting together
 	// cannot overload the database. Zero means defaultSnapshotConns.
 	snapshotConns int
+	// snapshotMaxRows is the most rows of one channel a client starts
+	// with: they are held in memory until sent. Zero means no limit.
+	snapshotMaxRows int
 	// subscriberBuffer is how many transactions a client may fall behind
 	// before it catches up. Zero means defaultSubscriberBuffer.
 	subscriberBuffer int
@@ -255,7 +266,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 		return err
 	}
 	defer pool.Close()
-	snapshots := snapshot.NewReader(pool, opts.channels)
+	snapshots := snapshot.NewReader(pool, opts.channels, opts.snapshotMaxRows)
 
 	h := hub.New(channel.NewIndex(opts.channels), hub.Config{
 		Buffer:    cmp.Or(opts.subscriberBuffer, defaultSubscriberBuffer),

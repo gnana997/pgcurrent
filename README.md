@@ -77,6 +77,7 @@ pgcurrent -config pgcurrent.yaml [flags]
 | `-slot`   | `pgcurrent` | name of the [replication slot](#the-replication-slot), created if it does not exist; one running instance per slot |
 | `-temporary-slot` | off | use a temporary slot, dropped when pgcurrent stops: changes made while it is stopped are not delivered |
 | `-snapshot-conns` | `4` | most database connections reading new clients' [first rows](#the-first-rows) at once |
+| `-snapshot-max-rows` | `100000` | most rows of one channel a client [starts with](#too-many-rows); `0` for no limit |
 | `-resume-transactions` | `10000` | most recent transactions kept for clients that [reconnect](#reconnecting); `0` makes every reconnecting client start over |
 | `-resume-window` | `5m` | longest a transaction is kept for clients that reconnect; `0` for no limit |
 | `-tls-cert` | `$PGCURRENT_TLS_CERT` | PEM certificate file, with any intermediate certificates; serves HTTPS when set with `-tls-key` |
@@ -272,6 +273,24 @@ part of a snapshot, the new rows replace it. To a new client, they are
 harmless. Their empty `id:` clears the client's last event ID, so that it
 cannot [resume](#reconnecting) from an earlier stream's ID while it holds
 only part of these rows.
+
+#### Too many rows
+
+A client's first rows are held in memory until they are sent, so pgcurrent
+reads at most `-snapshot-max-rows` rows of each channel for one client. A
+client with more of a channel's rows is sent none: after the resets, a
+`too-many-rows` event names the channel and the limit, and the stream ends.
+
+```
+event: too-many-rows
+data: {"channel":"orders","limit":100000}
+
+```
+
+Reconnecting would only meet the same answer, so a client should stop,
+with `close()`, and ask for fewer rows: other channels, or a filter that
+narrows them (see [Filters](#filters)). The event is not called `error`,
+which `EventSource` also fires when the connection fails.
 
 ### Changes
 
@@ -507,8 +526,11 @@ A new client's first rows are read in a `REPEATABLE READ` transaction, on a
 pool of at most `-snapshot-conns` connections, after locking the channels'
 tables in `ACCESS SHARE` mode, as any read does: `TRUNCATE` does not keep
 old rows for earlier snapshots, so it waits until the rows have been read;
-other writes do not wait. Clients beyond the pool's size wait their turn,
-so many connecting at once cannot overload the database.
+other writes do not wait. Every row is read before the first is sent, and
+the transaction ended, so a client that reads slowly holds neither a
+connection nor the lock: memory holds its rows instead, at most
+`-snapshot-max-rows` of each channel. Clients beyond the pool's size wait
+their turn, so many connecting at once cannot overload the database.
 Meanwhile, the changes the client would receive are held. The snapshot's
 transaction IDs (`pg_current_snapshot()`) tell which of them the rows
 already contain: those are skipped, and the rest are sent after the rows.

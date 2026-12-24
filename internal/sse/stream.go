@@ -227,7 +227,14 @@ func (s *stream) snapshotRead(res snapshotResult) bool {
 	s.rows, s.read = nil, nil
 	s.stopSnapshot()
 	if res.err != nil {
-		if s.ctx.Err() == nil {
+		var tooMany *snapshot.TooManyRowsError
+		switch {
+		case errors.As(res.err, &tooMany):
+			// Reconnecting will not help: the client needs fewer rows, or
+			// the limit raised. It has been sent none.
+			s.log.Warn("client refused: too many rows", "channel", tooMany.Channel, "limit", tooMany.Limit)
+			s.send(func(w io.Writer) error { return writeTooManyRows(w, tooMany) })
+		case s.ctx.Err() == nil:
 			s.log.Warn("cannot read snapshot", "err", res.err)
 		}
 		return false

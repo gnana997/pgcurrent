@@ -618,13 +618,8 @@ func (h *handoff) check(rt *rapid.T) {
 					h.step("holder %d rolls back", w)
 				}
 			}
-		case 9: // the table is truncated; it waits for no held transaction
+		case 9: // the table is truncated; it waits for no held transaction, nor for clients that do not read
 			if holds[0] == nil && holds[1] == nil && rapid.IntRange(0, 3).Draw(rt, "truncate") == 0 {
-				// Nor for a client that does not read its snapshot, which
-				// holds the snapshot's lock until its write times out.
-				for _, c := range clients {
-					c.pause(false)
-				}
 				if _, err := h.writer.Exec(ctx, "TRUNCATE "+h.table); err != nil {
 					rt.Fatal(err)
 				}

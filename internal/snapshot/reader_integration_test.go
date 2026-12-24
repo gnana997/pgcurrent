@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/gnana997/pgcurrent/internal/change"
 	"github.com/gnana997/pgcurrent/internal/channel"
@@ -134,7 +135,7 @@ channels:
 	defer pool.Close()
 
 	fromSnapshot := map[string]map[string]string{"all": {}, "mine": {}}
-	if _, err := NewReader(pool, channels).Read(ctx, req, func(rs Rows) error {
+	if _, err := NewReader(pool, channels, 0).Read(ctx, req, func(rs Rows) error {
 		for _, r := range rs.Rows {
 			fromSnapshot[rs.Channel][encode(t, r.PK)] = encode(t, r.Row)
 		}
@@ -218,7 +219,7 @@ func TestReaderChunks(t *testing.T) {
 	defer pool.Close()
 
 	var chunks []Rows
-	if _, err := NewReader(pool, channels).Read(ctx, channel.Request{"all": nil}, func(rs Rows) error {
+	if _, err := NewReader(pool, channels, 0).Read(ctx, channel.Request{"all": nil}, func(rs Rows) error {
 		chunks = append(chunks, rs) // kept, not copied
 		return nil
 	}); err != nil {
@@ -290,36 +291,42 @@ func TestReaderTruncate(t *testing.T) {
 	// second table not yet read: truncate it then, and wait until the
 	// truncate has either committed or is waiting for a lock.
 	truncated := make(chan error, 1)
-	read := map[string]int{}
-	_, err = NewReader(pool, channels).Read(ctx, channel.Request{"a": nil, "b": nil}, func(rs Rows) error {
-		read[rs.Channel] += len(rs.Rows)
-		if rs.Channel != "a" {
-			return nil
+	var waitErr error
+	r := NewReader(pool, channels, 0)
+	r.read = func(name string) {
+		if name != "a" {
+			return
 		}
 		go func() {
 			_, err := admin.Exec(ctx, "TRUNCATE "+second)
 			truncated <- err
 		}()
+		waitErr = errors.New("truncate neither committed nor waited within 5s")
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			select {
 			case err := <-truncated:
 				truncated <- err
-				return nil
+				waitErr = nil
+				return
 			default:
 			}
 			var waiting bool
-			if err := watch.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
-				WHERE query = $1 AND wait_event_type = 'Lock')`, "TRUNCATE "+second).Scan(&waiting); err != nil {
-				return err
-			}
-			if waiting {
-				return nil
+			if waitErr = watch.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+				WHERE query = $1 AND wait_event_type = 'Lock')`, "TRUNCATE "+second).Scan(&waiting); waitErr != nil || waiting {
+				return
 			}
 		}
-		return errors.New("truncate neither committed nor waited within 5s")
+	}
+	read := map[string]int{}
+	_, err = r.Read(ctx, channel.Request{"a": nil, "b": nil}, func(rs Rows) error {
+		read[rs.Channel] += len(rs.Rows)
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if waitErr != nil {
+		t.Fatal(waitErr)
 	}
 	if err := <-truncated; err != nil {
 		t.Fatalf("truncate: %v", err)
@@ -327,4 +334,122 @@ func TestReaderTruncate(t *testing.T) {
 	if read["a"] != 2 || read["b"] != 2 {
 		t.Errorf("read %v, want 2 rows of each table as of the snapshot", read)
 	}
+}
+
+// readerFixture returns a pool of one connection, a connection of its
+// own, and channels a and b of two new tables of n rows each, keyed by id.
+func readerFixture(t *testing.T, n int) (*pgxpool.Pool, *pgx.Conn, *channel.Set, [2]string) {
+	t.Helper()
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+	stamp := time.Now().UnixNano()
+	tables := [2]string{fmt.Sprintf("reader_a_%d", stamp), fmt.Sprintf("reader_b_%d", stamp)}
+	admin, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP TABLE IF EXISTS "+tables[0]+", "+tables[1]); err != nil {
+			t.Errorf("drop tables: %v", err)
+		}
+		_ = admin.Close(context.Background())
+	})
+	keyed := channel.Table{PK: []string{"id"}, ReplicaIdentity: "default", Types: map[string]string{"id": "int4"}}
+	known := map[string]channel.Table{}
+	for _, name := range tables {
+		if _, err := admin.Exec(t.Context(), fmt.Sprintf(
+			"CREATE TABLE %s (id int PRIMARY KEY); INSERT INTO %[1]s SELECT generate_series(1, %d)", name, n)); err != nil {
+			t.Fatal(err)
+		}
+		known["public."+name] = keyed
+	}
+	channels, err := channel.Parse(strings.NewReader("channels:\n  a:\n    table: " + tables[0] + "\n    columns: [id]\n  b:\n    table: " + tables[1] + "\n    columns: [id]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channels, err = channels.WithTables(known); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewPool(dsn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool, admin, channels, tables
+}
+
+// TestReaderEndsBeforeEmit checks that a Reader passes rows on only once
+// its transaction has ended: a client that takes them slowly holds neither
+// a connection nor a lock on the tables.
+func TestReaderEndsBeforeEmit(t *testing.T) {
+	pool, admin, channels, tables := readerFixture(t, chunkRows+1)
+	ctx := t.Context()
+
+	emitted := 0
+	_, err := NewReader(pool, channels, 0).Read(ctx, channel.Request{"a": nil, "b": nil}, func(rs Rows) error {
+		emitted += len(rs.Rows)
+		if emitted > len(rs.Rows) {
+			return nil // checked once, at the first chunk
+		}
+		acquireCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		conn, err := pool.Acquire(acquireCtx) // its only connection
+		if err != nil {
+			return fmt.Errorf("the pool's connection is still in use: %w", err)
+		}
+		conn.Release()
+		tx, err := admin.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(ctx, "LOCK TABLE "+tables[0]+", "+tables[1]+" IN ACCESS EXCLUSIVE MODE NOWAIT"); err != nil {
+			return fmt.Errorf("the tables are still locked: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 2 * (chunkRows + 1); emitted != want {
+		t.Errorf("passed on %d rows, want %d", emitted, want)
+	}
+}
+
+// TestReaderMaxRows checks that a Reader reads up to its limit of rows of
+// each channel, and for a channel with more, passes on none and says
+// which.
+func TestReaderMaxRows(t *testing.T) {
+	pool, _, channels, _ := readerFixture(t, 5)
+	ctx := t.Context()
+	req := channel.Request{"a": nil, "b": nil}
+
+	emitted := 0
+	count := func(rs Rows) error { emitted += len(rs.Rows); return nil }
+	if _, err := NewReader(pool, channels, 5).Read(ctx, req, count); err != nil {
+		t.Fatalf("at the limit: %v", err)
+	}
+	if emitted != 10 {
+		t.Errorf("at the limit: passed on %d rows, want 10", emitted)
+	}
+
+	emitted = 0
+	_, err := NewReader(pool, channels, 4).Read(ctx, req, count)
+	var tooMany *TooManyRowsError
+	if !errors.As(err, &tooMany) || tooMany.Channel != "a" || tooMany.Limit != 4 {
+		t.Fatalf("over the limit: err %v, want too many rows of channel a, limit 4", err)
+	}
+	if emitted != 0 {
+		t.Errorf("over the limit: passed on %d rows, want none", emitted)
+	}
+	// The connection went back to the pool.
+	acquireCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	conn, err := pool.Acquire(acquireCtx)
+	if err != nil {
+		t.Fatalf("the pool's connection is still in use: %v", err)
+	}
+	conn.Release()
 }

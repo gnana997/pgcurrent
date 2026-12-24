@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -373,6 +374,47 @@ func TestRunIntegration(t *testing.T) {
 		t.Errorf("event %q with %s, want an insert with the row's key", event, line)
 	}
 	stop()
+}
+
+// TestRunRefusesTooManyRowsIntegration checks that -snapshot-max-rows
+// refuses a client with more rows of a channel than it allows: the client
+// is told so, and its stream ends.
+func TestRunRefusesTooManyRowsIntegration(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+	suffix := time.Now().UnixNano()
+	prefix := fmt.Sprintf("max-rows-test-%d-", suffix)
+	cleanupRows(t, dsn, prefix)
+	db, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(context.Background()) }()
+	if _, err := db.Exec(t.Context(), `INSERT INTO orders (user_id, item, amount)
+		VALUES ('test', $1 || 'a', 1), ('test', $1 || 'b', 1)`, prefix); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	addr, stop := startRun(t, options{
+		dbURL:           dsn,
+		publication:     "pgcurrent",
+		slot:            fmt.Sprintf("pgcurrent_max_rows_test_%d", suffix),
+		temporarySlot:   true,
+		config:          writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
+		snapshotMaxRows: 1,
+	})
+	defer stop()
+
+	c := openClient(t, "http://"+addr+"/events", "")
+	c.waitFor(t, "event: too-many-rows")
+	if line := c.waitFor(t, "data: "); line != `data: {"channel":"orders","limit":1}` {
+		t.Errorf("data %q, want orders and its limit of 1", line)
+	}
+	c.waitEnd(t)
+	if slices.Contains(c.events, "snapshot") {
+		t.Errorf("events %q: rows were sent", c.events)
+	}
 }
 
 // TestRunAuthIntegration checks authentication from end to end: with auth

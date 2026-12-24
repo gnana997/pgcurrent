@@ -319,3 +319,23 @@ data: {"channel":"users"}
 		t.Errorf("writeSnapshot of an unencodable value: %v, want errEncode", err)
 	}
 }
+
+// TestHandlerTooManyRows checks that a client with more rows than a
+// snapshot reads is told which channel, and how many it may have, and
+// that its stream then ends.
+func TestHandlerTooManyRows(t *testing.T) {
+	t.Parallel()
+
+	snap := newFakeSnapshot(seesAll)
+	snap.err = &snapshot.TooManyRowsError{Channel: "orders", Limit: 100}
+	close(snap.release)
+	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, snapshots: snap.read})
+	f.mark(t, 0x10)
+	s := f.openChannels(t, "orders")
+	s.resets(t, "orders")
+	ev := s.nextEvent(t)
+	if ev.name != "too-many-rows" || ev.hasID || ev.data.Channel != "orders" || ev.data.Limit != 100 {
+		t.Fatalf("event %+v, want too-many-rows of orders, limit 100, without an ID", ev)
+	}
+	s.wantEnd(t)
+}
