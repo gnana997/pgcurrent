@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,37 +52,73 @@ func TestStreamReconnectsIntegration(t *testing.T) {
 	}
 }
 
-// TestStreamStopsWhenSlotGoneIntegration checks that Stream gives up,
-// rather than reconnecting, when the slot it streamed from is dropped while
-// it is disconnected: what was committed meanwhile is lost to it.
-func TestStreamStopsWhenSlotGoneIntegration(t *testing.T) {
-	dsn := testDB(t)
-	db, slot, _ := reconnectFixture(t, dsn)
+// TestStreamStartsOverIntegration checks that when the slot is dropped or
+// moved on while Stream is disconnected, so that what was committed
+// meanwhile is lost to it, Stream starts over in a new epoch, rather than
+// carrying on as if nothing were missing.
+func TestStreamStartsOverIntegration(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// lose makes the slot lose what was committed while Stream was
+		// disconnected, once it has been.
+		lose func(t *testing.T, db *pgx.Conn, slot string)
+	}{
+		{"slot dropped", func(t *testing.T, db *pgx.Conn, slot string) {
+			waitUntil(t, 5*time.Second, func() bool {
+				_, err := db.Exec(context.Background(),
+					`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active`, slot)
+				var n int
+				return err == nil && db.QueryRow(context.Background(),
+					`SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&n) == nil && n == 0
+			}, "slot %q not dropped", slot)
+		}},
+		{"slot moved on", func(t *testing.T, db *pgx.Conn, slot string) {
+			waitUntil(t, 5*time.Second, func() bool {
+				_, err := db.Exec(context.Background(),
+					`SELECT pg_replication_slot_advance($1, pg_current_wal_lsn())`, slot)
+				return err == nil
+			}, "slot %q not moved on", slot)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dsn := testDB(t)
+			db, slot, insert := reconnectFixture(t, dsn)
 
-	// Long enough to drop the slot before Stream reconnects.
-	s := startStreamWith(t, Config{DatabaseURL: dsn, SlotName: slot, StatusInterval: time.Second,
-		ReconnectMin: 4 * time.Second, ReconnectMax: 4 * time.Second})
-	s.next(t)
-	go func() {
-		for range s.txs { // keep Stream from waiting on its consumer
-		}
-	}()
-	terminateSlotProcess(t, db, slot)
-	waitUntil(t, 5*time.Second, func() bool {
-		_, err := db.Exec(context.Background(),
-			`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active`, slot)
-		var n int
-		return err == nil && db.QueryRow(context.Background(),
-			`SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&n) == nil && n == 0
-	}, "slot %q not dropped", slot)
+			// Long enough to change the slot before Stream reconnects.
+			s := startStreamWith(t, Config{DatabaseURL: dsn, SlotName: slot, StatusInterval: time.Second,
+				ReconnectMin: 3 * time.Second, ReconnectMax: 3 * time.Second})
+			seen := collectItems(s.txs)
+			s.logs.waitFor(t, "streaming started", 15*time.Second)
+			insert("before")
+			seen.waitFor(t, slot, "before")
 
-	select {
-	case err := <-s.err:
-		if err == nil || !strings.Contains(err.Error(), "no longer exists") {
-			t.Errorf("Stream returned %v, want the slot no longer exists", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("Stream did not return")
+			terminateSlotProcess(t, db, slot)
+			insert("lost")
+			tt.lose(t, db, slot)
+			s.logs.waitFor(t, "the database's history may have changed: streaming starts over, and so do clients", 15*time.Second)
+			s.logs.waitFor(t, "streaming resumed", 15*time.Second) // so the slot has what follows
+			insert("after")
+			seen.waitFor(t, slot, "after")
+
+			if n := seen.count("lost-" + slot); n != 0 {
+				t.Errorf("row committed while the slot lost it arrived %d times", n)
+			}
+			histories := seen.histories()
+			if len(histories) != 2 {
+				t.Fatalf("values arrived in %d epochs, want 2", len(histories))
+			}
+			for i, h := range histories {
+				if !h.startsWithMark {
+					t.Errorf("epoch %d begins with a transaction, want a progress mark", i)
+				}
+			}
+			if e := seen.epochOf("before-" + slot); e != histories[0].epoch {
+				t.Errorf("row before the break is of epoch %x, want the first, %x", e, histories[0].epoch)
+			}
+			if e := seen.epochOf("after-" + slot); e != histories[1].epoch {
+				t.Errorf("row after the break is of epoch %x, want the second, %x", e, histories[1].epoch)
+			}
+		})
 	}
 }
 
@@ -194,23 +231,36 @@ func terminateSlotProcess(t *testing.T, db *pgx.Conn, slot string) {
 	}, "no server process streams from slot %q", slot)
 }
 
-// items counts the orders inserted, by item, in the transactions received.
+// items counts the orders inserted, by item, in the transactions received,
+// and records their epochs.
 type items struct {
 	mu     sync.Mutex
 	counts map[string]int
+	epochs map[string]uint64 // by item
+	epoch  []history         // in the order they began
 	closed bool
+}
+
+// history is an epoch, as values arrived in it.
+type history struct {
+	epoch          uint64
+	startsWithMark bool
 }
 
 // collectItems receives from txs until it is closed, counting items.
 func collectItems(txs <-chan *change.Transaction) *items {
-	it := &items{counts: map[string]int{}}
+	it := &items{counts: map[string]int{}, epochs: map[string]uint64{}}
 	go func() {
 		for tx := range txs {
 			it.mu.Lock()
+			if n := len(it.epoch); n == 0 || it.epoch[n-1].epoch != tx.Epoch {
+				it.epoch = append(it.epoch, history{tx.Epoch, tx.Progress()})
+			}
 			for _, ev := range tx.Events {
 				if ev.Op == change.Insert && ev.Table == "orders" {
 					if item, ok := ev.New["item"].(string); ok {
 						it.counts[item]++
+						it.epochs[item] = tx.Epoch
 					}
 				}
 			}
@@ -227,6 +277,20 @@ func (it *items) count(item string) int {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	return it.counts[item]
+}
+
+// epochOf returns the epoch of the last transaction item arrived in.
+func (it *items) epochOf(item string) uint64 {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.epochs[item]
+}
+
+// histories returns the epochs values arrived in, in order.
+func (it *items) histories() []history {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return slices.Clone(it.epoch)
 }
 
 // waitFor waits until the item named name, for slot, has arrived.

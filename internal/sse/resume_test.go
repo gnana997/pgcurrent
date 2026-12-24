@@ -114,7 +114,7 @@ func fingerprintOf(t *testing.T, f *fixture, channels string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return req.Fingerprint()
+	return req.Fingerprint(0)
 }
 
 // TestHandlerResumesWhenHubStarts checks that a client that reconnects to a
@@ -192,7 +192,7 @@ func TestHandlerResumeFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := http.Header{"Authorization": {"Org a"}, "Last-Event-ID": {"0/10." + req.Fingerprint()}}
+	header := http.Header{"Authorization": {"Org a"}, "Last-Event-ID": {"0/10." + req.Fingerprint(0)}}
 	s := f.openWith(t, f.url+"?channels=org_users", header)
 	if got, want := s.events(t, 2), []string{"0/200:0 insert org_users/7", "0/300"}; !slices.Equal(got, want) {
 		t.Fatalf("events %q, want %q", got, want)

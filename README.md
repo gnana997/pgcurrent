@@ -369,7 +369,9 @@ Clients also resume across a restart of pgcurrent: when it stops, it sends
 each client the ID of its final position, and when it starts again, it
 continues from that position in the [replication slot](#the-replication-slot),
 so a client that reconnects receives what was committed in between. Clients
-that connect while pgcurrent is starting wait until it is streaming.
+that connect while pgcurrent is starting wait until it is streaming. A
+client never resumes across a [failover](#the-replication-slot): its ID
+is of the history it was in, and in another it starts over.
 
 Events carry an ID only once the client's rows are exactly those of a place
 in the stream. Changes sent while a snapshot is being caught up with have
@@ -542,9 +544,16 @@ pgcurrent reconnects, waiting longer after each failed attempt, up to 30
 seconds, and continues from the last transaction it sent: clients stay
 connected, and miss nothing. A connection on which PostgreSQL stays silent
 for 30 seconds, as when the network fails without closing it, counts as
-lost. pgcurrent stops instead if it cannot be sure it continues the same
-history: if the slot is gone, or the server is on another timeline, as
-after a failover.
+lost.
+
+If pgcurrent cannot be sure it continues the same history, it starts
+over: when the server is another one or on another timeline, as after a
+failover, or when the slot is gone or has moved past the last transaction
+sent. It streams from the slot as it finds it, or a new one, and every
+client starts over in its stream, with resets and a new snapshot. Changes
+clients had that the new server lacks, as with asynchronous replication,
+are gone from their rows, and changes committed while there was no slot
+are in them. IDs from before do not resume.
 
 While pgcurrent is stopped, PostgreSQL keeps all WAL written since, so that
 pgcurrent can catch up. Set `max_slot_wal_keep_size` to bound it: past that

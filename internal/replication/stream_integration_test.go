@@ -180,7 +180,8 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 	// Stream closes txs. Positions must only increase, starting with a
 	// progress mark.
 	var mu sync.Mutex
-	var first, lastMark change.LSN
+	var first change.LSN
+	marks := map[change.LSN]bool{}
 	go func() {
 		var last *change.Transaction
 		for tx := range txs {
@@ -196,7 +197,7 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 				if first == 0 {
 					first = tx.LSN
 				}
-				lastMark = tx.LSN
+				marks[tx.LSN] = true
 				mu.Unlock()
 			}
 		}
@@ -236,6 +237,9 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exactly before: a transaction could commit at the confirmed position.
+	// Marks are sent as the position moves, and it is confirmed with the
+	// next status update, so with other activity on the server the latest
+	// mark may stay ahead of it: one sent earlier is just before it.
 	waitUntil(t, 10*time.Second, func() bool {
 		var confirmed string
 		if err := db.QueryRow(context.Background(),
@@ -248,7 +252,7 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		return lastMark >= want-1 && lastMark == c-1
+		return c-1 >= want-1 && marks[c-1]
 	}, "no progress mark at %s or later, just before the confirmed position", want-1)
 
 	cancel()

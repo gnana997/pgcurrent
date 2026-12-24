@@ -11,19 +11,39 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func TestSameHistory(t *testing.T) {
+func TestChangedHistory(t *testing.T) {
 	s := &streamer{systemID: "7722193693684998178", timeline: 1}
 	for _, tt := range []struct {
-		name string
-		sys  pglogrepl.IdentifySystemResult
-		ok   bool
+		name    string
+		sys     pglogrepl.IdentifySystemResult
+		changed bool
 	}{
-		{"same", pglogrepl.IdentifySystemResult{SystemID: "7722193693684998178", Timeline: 1}, true},
-		{"promoted replica", pglogrepl.IdentifySystemResult{SystemID: "7722193693684998178", Timeline: 2}, false},
-		{"other server", pglogrepl.IdentifySystemResult{SystemID: "7722193693684998179", Timeline: 1}, false},
+		{"same", pglogrepl.IdentifySystemResult{SystemID: "7722193693684998178", Timeline: 1}, false},
+		{"promoted replica", pglogrepl.IdentifySystemResult{SystemID: "7722193693684998178", Timeline: 2}, true},
+		{"other server", pglogrepl.IdentifySystemResult{SystemID: "7722193693684998179", Timeline: 1}, true},
 	} {
-		if err := s.sameHistory(tt.sys); (err == nil) != tt.ok {
-			t.Errorf("%s: sameHistory = %v, want ok %t", tt.name, err, tt.ok)
+		if why := s.changedHistory(tt.sys); (why != "") != tt.changed {
+			t.Errorf("%s: changedHistory = %q, want changed %t", tt.name, why, tt.changed)
+		}
+	}
+}
+
+// TestEpoch checks that histories that may differ have different epochs,
+// and that the same one has the same in another process.
+func TestEpoch(t *testing.T) {
+	base := epoch("7722193693684998178", 1, 0)
+	if again := epoch("7722193693684998178", 1, 0); again != base {
+		t.Errorf("epoch of the same history = %x, then %x", base, again)
+	}
+	for name, e := range map[string]uint64{
+		"other server":   epoch("7722193693684998179", 1, 0),
+		"other timeline": epoch("7722193693684998178", 2, 0),
+		"after a break":  epoch("7722193693684998178", 1, 1),
+		// Neither part may run into the next.
+		"shifted digits": epoch("772219369368499817", 81, 0),
+	} {
+		if e == base {
+			t.Errorf("%s: epoch = %x, the same as the first history's", name, e)
 		}
 	}
 }

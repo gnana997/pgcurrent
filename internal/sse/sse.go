@@ -129,7 +129,7 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		rc := http.NewResponseController(w)
 		s := &stream{
 			log: log, hub: h, channels: channels, snapshots: snapshots,
-			req: req, names: slices.Sorted(maps.Keys(req)), fingerprint: req.Fingerprint(),
+			req: req, names: slices.Sorted(maps.Keys(req)),
 			limit: limit, heartbeat: heartbeat, w: w, rc: rc, ctx: ctx,
 		}
 
@@ -148,9 +148,12 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		// client resumes from there; otherwise it starts over. It is
 		// subscribed before its headers are sent, so it receives every
 		// transaction from the moment it sees the stream open.
+		// Its ID is of the history it was in: one from another history,
+		// as before a failover, does not match.
 		lastID := r.Header.Get("Last-Event-ID")
-		from, resuming := parseEventID(lastID, s.fingerprint)
-		missed, resumed := s.join(from, resuming)
+		history := h.History()
+		from, resuming := parseEventID(lastID, req.Fingerprint(history))
+		missed, resumed := s.join(history, from, resuming)
 		defer func() { h.Unsubscribe(s.sub) }() // s.sub changes when the client falls behind
 
 		log.Debug("client connected", "clients", h.Len(), "channels", len(req), "resumed", resumed)

@@ -57,6 +57,12 @@ func (r *ring[T]) drop() uint64 {
 	return pos
 }
 
+// clear drops every value.
+func (r *ring[T]) clear() {
+	clear(r.vals) // so the values can be garbage collected
+	r.first, r.n = 0, 0
+}
+
 // after returns the values kept with a position after pos, oldest first,
 // in a new slice.
 func (r *ring[T]) after(pos uint64) []T {

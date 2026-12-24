@@ -313,6 +313,7 @@ type num int
 
 func (n num) Position() uint64 { return uint64(n) }
 func (n num) Progress() bool   { return false }
+func (n num) History() uint64  { return 0 }
 
 // wantOdd is an Index whose subscribers want either odd or even numbers,
 // and receive them multiplied by their own factor.

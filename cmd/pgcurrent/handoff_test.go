@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"pgregory.net/rapid"
 
 	"github.com/gnana997/pgcurrent/internal/channel"
@@ -52,7 +53,8 @@ func TestHandoffProperty(t *testing.T) {
 		env.reconnected.resumed.Load(), env.reconnected.startedOver.Load())
 	t.Logf("pgcurrent stopped %d times (%d closing connections still open) and crashed %d times; reconnections after: %d resumed, %d started over",
 		env.stops.Load(), env.log.closedLate.Load(), env.crashes.Load(), env.afterRestart.resumed.Load(), env.afterRestart.startedOver.Load())
-	t.Logf("replication connection lost %d times, and resumed %d times", env.log.lost.Load(), env.log.resumed.Load())
+	t.Logf("replication connection lost %d times, and resumed %d times; the history changed %d times, and clients started over %d times",
+		env.log.lost.Load(), env.log.resumed.Load(), env.log.broken.Load(), env.log.restarted.Load())
 	t.Logf("clients that fell behind: %d caught up, %d started over, %d had their stream ended",
 		env.log.caughtUp.Load(), env.log.startedOver.Load(), env.ended.Load())
 }
@@ -108,13 +110,15 @@ func (h *handoff) restarts() int64 {
 type logBuffer struct {
 	mu    sync.Mutex
 	lines []string
-	// Clients that fell behind, and caught up or started over.
-	caughtUp, startedOver atomic.Int64
+	// Clients that fell behind, and caught up or started over, and that
+	// started over in a new history.
+	caughtUp, startedOver, restarted atomic.Int64
 	// Times replication started, and stops that closed connections still
 	// open.
 	streaming, closedLate atomic.Int64
-	// Times the replication connection was lost, and streaming resumed.
-	lost, resumed atomic.Int64
+	// Times the replication connection was lost, streaming resumed, and
+	// the history changed.
+	lost, resumed, broken atomic.Int64
 }
 
 func (b *logBuffer) Write(p []byte) (int, error) {
@@ -123,6 +127,9 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	}
 	if bytes.Contains(p, []byte("streaming resumed")) {
 		b.resumed.Add(1)
+	}
+	if bytes.Contains(p, []byte("history may have changed")) {
+		b.broken.Add(1)
 	}
 	if bytes.Contains(p, []byte("streaming started")) {
 		b.streaming.Add(1)
@@ -135,6 +142,9 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	}
 	if bytes.Contains(p, []byte("starting over")) {
 		b.startedOver.Add(1)
+	}
+	if bytes.Contains(p, []byte("history changed: the client starts over")) {
+		b.restarted.Add(1)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -354,6 +364,72 @@ func (h *handoff) endReplication() error {
 	}
 }
 
+// breakHistory ends the server's replication connection and drops its
+// slot before it reconnects, as a failover to a server without the slot
+// would: what is committed until it has a new one is lost to the stream.
+// It returns once the server streams again, with a new slot, so that one
+// started later need not create it. Creating a slot waits for every
+// transaction in progress, so it does nothing if holding, or unless the
+// server is streaming, and reports whether it broke the history.
+func (h *handoff) breakHistory(holding bool) (bool, error) {
+	if holding {
+		return false, nil
+	}
+	broken, resumed := h.log.broken.Load(), h.log.resumed.Load()
+	dropped, err := h.dropStreamingSlot()
+	if !dropped || err != nil {
+		return false, err
+	}
+	for start := time.Now(); h.log.broken.Load() == broken || h.log.resumed.Load() == resumed; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 15*time.Second {
+			return false, errors.New("not streaming again within 15s after the slot was lost")
+		}
+	}
+	return true, nil
+}
+
+// dropStreamingSlot ends the server's replication connection and drops
+// its slot, if the server is streaming from it, and reports whether it
+// did.
+func (h *handoff) dropStreamingSlot() (bool, error) {
+	for start, ended := time.Now(), false; ; time.Sleep(time.Millisecond) {
+		var active, streaming bool
+		var pid int
+		err := h.writer.QueryRow(context.Background(), `
+			SELECT s.active, coalesce(s.active_pid, 0), coalesce(r.state IN ('streaming', 'catchup'), false)
+			FROM pg_replication_slots s LEFT JOIN pg_stat_replication r ON r.pid = s.active_pid
+			WHERE s.slot_name = $1`, h.table).Scan(&active, &pid, &streaming)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ended, nil // dropped, or not there to begin with
+		case err != nil:
+			return false, fmt.Errorf("look up the slot: %v", err)
+		case !ended && !streaming:
+			return false, nil
+		case time.Since(start) > 15*time.Second:
+			return false, errors.New("the slot could not be dropped within 15s")
+		case active:
+			// Once more if the server reconnected first.
+			if _, err := h.writer.Exec(context.Background(), "SELECT pg_terminate_backend($1)", pid); err != nil {
+				return false, fmt.Errorf("end the slot's server process: %v", err)
+			}
+			ended = true
+		default:
+			_, err := h.writer.Exec(context.Background(), "SELECT pg_drop_replication_slot($1)", h.table)
+			if err != nil && !isObjectInUse(err) {
+				return false, fmt.Errorf("drop the slot: %v", err)
+			}
+		}
+	}
+}
+
+// isObjectInUse reports whether err is Postgres refusing to drop a slot a
+// server process still streams from.
+func isObjectInUse(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55006"
+}
+
 // dropSlot drops the server's slot, once its server process has let it go.
 func (h *handoff) dropSlot(t *testing.T) {
 	ctx := context.Background()
@@ -568,14 +644,24 @@ func (h *handoff) check(rt *rapid.T) {
 				h.start(rt)
 				h.step("pgcurrent starts")
 			} else if rapid.IntRange(0, 2).Draw(rt, "stop") == 0 {
-				if rapid.IntRange(0, 2).Draw(rt, "interruption") == 0 {
+				switch rapid.IntRange(0, 3).Draw(rt, "interruption") {
+				case 0:
 					// pgcurrent keeps running, and reconnects, while
 					// what follows goes on.
 					if err := h.endReplication(); err != nil {
 						rt.Fatal(err)
 					}
 					h.step("the replication connection is lost")
-					break
+					continue
+				case 1:
+					// Likewise, but every client starts over. Not while a
+					// transaction is held: a new slot waits for it.
+					broke, err := h.breakHistory(holds != [2]*held{})
+					if err != nil {
+						rt.Fatal(err)
+					}
+					h.step("the slot is lost with the replication connection: %t", broke)
+					continue
 				}
 				crash := rapid.Bool().Draw(rt, "crash")
 				if err := h.stop(crash); err != nil {

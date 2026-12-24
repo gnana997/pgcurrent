@@ -16,6 +16,7 @@ type Batch struct {
 	LSN        change.LSN // the commit record's position
 	CommitTime time.Time
 	Changes    []Change // in commit order
+	Epoch      uint64   // the transaction's, see change.Transaction
 }
 
 // Position returns the position of the transaction's commit record.
@@ -23,6 +24,9 @@ func (b *Batch) Position() uint64 { return uint64(b.LSN) }
 
 // Progress reports whether b only marks progress.
 func (b *Batch) Progress() bool { return len(b.Changes) == 0 }
+
+// History returns b's epoch.
+func (b *Batch) History() uint64 { return b.Epoch }
 
 // Change is one change as a channel delivers it to clients.
 type Change struct {
@@ -78,7 +82,7 @@ func (s *Set) Route(tx *change.Transaction) *Batch {
 	if len(changes) == 0 {
 		return nil
 	}
-	return &Batch{XID: tx.XID, LSN: tx.LSN, CommitTime: tx.CommitTime, Changes: changes}
+	return &Batch{XID: tx.XID, LSN: tx.LSN, CommitTime: tx.CommitTime, Changes: changes, Epoch: tx.Epoch}
 }
 
 // change returns ev, the transaction's change at index i, as the channel

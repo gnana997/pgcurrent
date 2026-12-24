@@ -23,7 +23,7 @@ type stream struct {
 	snapshots   Snapshotter // nil: clients start with the next change
 	req         channel.Request
 	names       []string // req's channels, sorted
-	fingerprint string   // req's, in event IDs
+	fingerprint string   // req's in sub's history, in event IDs
 	limit       limits
 	heartbeat   time.Duration
 	w           http.ResponseWriter
@@ -60,15 +60,16 @@ type stream struct {
 	last uint64
 }
 
-// join subscribes the client: from position from, if resuming and the hub
-// kept every transaction since, and otherwise to start over. It returns
-// the transactions to pass to replay, or to startOver, and whether the
-// client resumes.
-func (s *stream) join(from position, resuming bool) (missed []*channel.Batch, resumed bool) {
+// join subscribes the client: from position from, in history, if
+// resuming and the hub kept every transaction since, and otherwise to
+// start over. It returns the transactions to pass to replay, or to
+// startOver, and whether the client resumes.
+func (s *stream) join(history uint64, from position, resuming bool) (missed []*channel.Batch, resumed bool) {
 	if resuming {
-		sub, missed, covered := s.hub.SubscribeAfter(s.req, from.after())
+		sub, missed, covered := s.hub.SubscribeAfter(s.req, history, from.after())
 		if covered {
-			s.sub, s.last, s.ids = sub, from.after(), true
+			s.use(sub)
+			s.last, s.ids = from.after(), true
 			return missed, true
 		}
 		s.hub.Unsubscribe(sub)
@@ -76,19 +77,27 @@ func (s *stream) join(from position, resuming bool) (missed []*channel.Batch, re
 	return s.joinOver(), false
 }
 
+// use makes sub the client's subscription.
+func (s *stream) use(sub *hub.Subscription[*channel.Batch]) {
+	s.sub = sub
+	s.fingerprint = s.req.Fingerprint(sub.History())
+}
+
 // joinOver subscribes the client to start over. With snapshots, it returns
 // every transaction the hub kept: Postgres can stream a transaction before
 // snapshots see it, so the snapshot may not contain them.
 func (s *stream) joinOver() []*channel.Batch {
+	s.at = 0 // no transaction taken yet, in what may be a new history
 	if s.snapshots == nil {
-		s.sub = s.hub.Subscribe(s.req)
+		s.use(s.hub.Subscribe(s.req))
 		return nil
 	}
 	// Subscribe before the snapshot is read: every transaction the
 	// snapshot misses is then among those kept, or delivered, or held until
-	// it has been read.
-	sub, kept, _ := s.hub.SubscribeAfter(s.req, 0)
-	s.sub = sub
+	// it has been read. All are wanted, so whether they cover a position
+	// does not matter.
+	sub, kept, _ := s.hub.SubscribeAfter(s.req, 0, 0)
+	s.use(sub)
 	return kept
 }
 
@@ -149,9 +158,9 @@ func (s *stream) replay(missed []*channel.Batch, from position) bool {
 // else by starting over. A client that falls behind that far while its
 // snapshot is read cannot keep up, and its stream ends.
 func (s *stream) catchUp() bool {
-	sub, missed, covered := s.hub.SubscribeAfter(s.req, s.at)
+	sub, missed, covered := s.hub.SubscribeAfter(s.req, s.sub.History(), s.at)
 	if covered {
-		s.sub = sub
+		s.use(sub)
 		s.log.Debug("client fell behind: catching up", "transactions", len(missed))
 		return s.replay(missed, position{})
 	}
@@ -161,6 +170,19 @@ func (s *stream) catchUp() bool {
 		return false
 	}
 	s.log.Info("client fell behind further than the transactions kept: starting over")
+	return s.startOver(s.joinOver(), true)
+}
+
+// restart starts the client over in the history that broke its
+// subscription off, even while its snapshot is read: the snapshot may be
+// of the history before.
+func (s *stream) restart() bool {
+	s.log.Debug("the stream's history changed: the client starts over")
+	if s.read != nil {
+		s.stopSnapshot()
+		s.rows, s.read, s.pending, s.held = nil, nil, nil, 0
+	}
+	s.cut = nil
 	return s.startOver(s.joinOver(), true)
 }
 
@@ -299,6 +321,8 @@ func (s *stream) run(expired <-chan time.Time) {
 				ok = s.handle(batch)
 			case s.sub.Dropped():
 				ok = s.catchUp()
+			case s.sub.Broken():
+				ok = s.restart()
 			default:
 				// The hub stopped. The client may resume from its last
 				// position, from this server's successor.

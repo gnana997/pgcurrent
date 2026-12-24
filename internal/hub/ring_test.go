@@ -153,7 +153,7 @@ func TestSubscribeAfter(t *testing.T) {
 	t.Parallel()
 
 	h, _ := newRetainingHub(3, 0)
-	if _, missed, covered := h.SubscribeAfter(struct{}{}, 0); covered || missed != nil {
+	if _, missed, covered := h.SubscribeAfter(struct{}{}, 0, 0); covered || missed != nil {
 		t.Errorf("before any value: %v, covered %t; want nothing, not covered", missed, covered)
 	}
 
@@ -177,7 +177,7 @@ func TestSubscribeAfter(t *testing.T) {
 		{after: 20, covered: true},
 		{after: 21}, // beyond the stream
 	} {
-		s, missed, covered := h.SubscribeAfter(struct{}{}, tc.after)
+		s, missed, covered := h.SubscribeAfter(struct{}{}, 0, tc.after)
 		if got := positions(missed); !slices.Equal(got, tc.want) || covered != tc.covered {
 			t.Errorf("after %d: %v, covered %t; want %v, covered %t", tc.after, got, covered, tc.want, tc.covered)
 		}
@@ -186,7 +186,7 @@ func TestSubscribeAfter(t *testing.T) {
 	in, done := start(h)
 	stop(t, in, done)
 
-	if s, missed, covered := h.SubscribeAfter(struct{}{}, 15); covered || missed != nil {
+	if s, missed, covered := h.SubscribeAfter(struct{}{}, 0, 15); covered || missed != nil {
 		t.Errorf("after the hub stopped: %v, covered %t; want nothing, not covered", missed, covered)
 	} else {
 		wantClosed(t, "late subscriber", s.C())
@@ -201,7 +201,7 @@ func TestSubscribeAfterStart(t *testing.T) {
 	h, _ := newRetainingHub(10, 0)
 	feed(h, txn(7))
 	for after, want := range map[uint64]bool{6: false, 7: true} {
-		if _, _, covered := h.SubscribeAfter(struct{}{}, after); covered != want {
+		if _, _, covered := h.SubscribeAfter(struct{}{}, 0, after); covered != want {
 			t.Errorf("after %d: covered %t, want %t", after, covered, want)
 		}
 	}
@@ -232,7 +232,7 @@ func TestRetainNothing(t *testing.T) {
 	h, _ := newRetainingHub(0, 0)
 	feed(h, txn(5), txn(6), mark(9))
 	for after, want := range map[uint64]bool{5: false, 6: true, 9: true} {
-		if _, missed, covered := h.SubscribeAfter(struct{}{}, after); covered != want || missed != nil {
+		if _, missed, covered := h.SubscribeAfter(struct{}{}, 0, after); covered != want || missed != nil {
 			t.Errorf("after %d: %v, covered %t; want nothing, covered %t", after, missed, covered, want)
 		}
 	}
@@ -251,11 +251,11 @@ func TestRetainFor(t *testing.T) {
 	later(3, 40*time.Second) // 1 is now 70s old
 	later(4, 10*time.Minute) // all others are old, but the newest is kept
 
-	_, missed, covered := h.SubscribeAfter(struct{}{}, 3)
+	_, missed, covered := h.SubscribeAfter(struct{}{}, 0, 3)
 	if got := positions(missed); !slices.Equal(got, []uint64{4}) || !covered {
 		t.Errorf("after 3: %v, covered %t; want [4], covered", got, covered)
 	}
-	if _, _, covered := h.SubscribeAfter(struct{}{}, 2); covered {
+	if _, _, covered := h.SubscribeAfter(struct{}{}, 0, 2); covered {
 		t.Error("after 2: covered, want not: 3 was dropped")
 	}
 }
@@ -273,7 +273,7 @@ func TestSubscribeAfterWhileRunning(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() {
-			s, missed, _ := h.SubscribeAfter(struct{}{}, 0)
+			s, missed, _ := h.SubscribeAfter(struct{}{}, 0, 0)
 			got := positions(missed)
 			for tx := range s.C() {
 				got = append(got, tx.Position())
@@ -311,7 +311,7 @@ func BenchmarkSubscribeAfter(b *testing.B) {
 	}{{"new", 0}, {"resume", kept - 10}} {
 		b.Run(bc.name, func(b *testing.B) {
 			for b.Loop() {
-				s, _, _ := h.SubscribeAfter(struct{}{}, bc.after)
+				s, _, _ := h.SubscribeAfter(struct{}{}, 0, bc.after)
 				h.Unsubscribe(s)
 			}
 		})

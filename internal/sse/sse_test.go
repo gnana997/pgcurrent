@@ -290,7 +290,7 @@ func (f *fixture) send(t *testing.T, tx *change.Transaction) {
 // same position, which changes nothing, it is done with batch.
 func (f *fixture) feed(t *testing.T, batch *channel.Batch) {
 	t.Helper()
-	for _, b := range []*channel.Batch{batch, {LSN: batch.LSN}} {
+	for _, b := range []*channel.Batch{batch, {LSN: batch.LSN, Epoch: batch.Epoch}} {
 		select {
 		case f.in <- b:
 		case <-time.After(2 * time.Second):

@@ -49,6 +49,10 @@ type Transaction struct {
 	LSN        LSN       `json:"lsn"` // the commit record's position
 	CommitTime time.Time `json:"commit_time"`
 	Events     []Event   `json:"events"`
+	// Epoch identifies the history of the database that the transaction is
+	// part of, as streamed: positions compare only within an epoch. It
+	// changes when the history may have, as after a failover.
+	Epoch uint64 `json:"-"`
 }
 
 // Position returns the position of the transaction's commit record.
@@ -56,3 +60,6 @@ func (tx *Transaction) Position() uint64 { return uint64(tx.LSN) }
 
 // Progress reports whether tx only marks progress.
 func (tx *Transaction) Progress() bool { return len(tx.Events) == 0 }
+
+// History returns tx's epoch.
+func (tx *Transaction) History() uint64 { return tx.Epoch }

@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"hash/fnv"
 	"maps"
@@ -32,13 +33,15 @@ func (s *Set) Match(b *Batch, req Request) *Batch {
 	if len(changes) == 0 {
 		return nil
 	}
-	return &Batch{XID: b.XID, LSN: b.LSN, CommitTime: b.CommitTime, Changes: changes}
+	return &Batch{XID: b.XID, LSN: b.LSN, CommitTime: b.CommitTime, Changes: changes, Epoch: b.Epoch}
 }
 
-// Fingerprint returns a short text that tells requests apart: equal
-// requests have the same fingerprint, and different ones almost never do.
-func (r Request) Fingerprint() string {
+// Fingerprint returns a short text that tells requests in a history apart:
+// equal requests in the same epoch (see change.Transaction) have the same
+// fingerprint, and others almost never do.
+func (r Request) Fingerprint(epoch uint64) string {
 	h := fnv.New64a()
+	h.Write(binary.BigEndian.AppendUint64(nil, epoch))
 	write := func(s string) {
 		h.Write([]byte(s))
 		h.Write([]byte{0}) // so that "ab","c" and "a","bc" differ

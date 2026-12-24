@@ -343,7 +343,7 @@ loop:
 			// it still learns of their position.
 			batch := opts.channels.Route(tx)
 			if batch == nil {
-				batch = &channel.Batch{LSN: tx.LSN}
+				batch = &channel.Batch{LSN: tx.LSN, Epoch: tx.Epoch}
 			}
 			hubIn <- batch // never waits long: the hub does not block on clients
 		case err := <-serveErr:

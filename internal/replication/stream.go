@@ -18,6 +18,7 @@ package replication
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -123,14 +124,21 @@ func (c *Config) validate() error {
 //
 // Once streaming has started, Stream reconnects whenever the connection is
 // lost or the server restarts, waiting longer after each attempt that
-// fails, and continues just after the last transaction it delivered. It
-// gives up if the database's history may have changed meanwhile: if the
-// server is another one or on another timeline, as after a failover, or if
-// the slot is gone or has moved past that transaction. Errors before
-// streaming has started, as in the configuration, are returned at once.
+// fails, and continues just after the last transaction it delivered.
+// Errors before streaming has started, as in the configuration, are
+// returned at once.
 //
-// The first value sent is a progress mark just before the position
-// streaming starts from: every transaction after it will be sent. When ctx
+// If the database's history may have changed meanwhile, Stream cannot
+// continue: the server may be another one or on another timeline, as after
+// a failover, and the slot may be gone or have moved past that transaction.
+// It then starts over from the slot as it finds it, or a new one, in a new
+// epoch (see change.Transaction): every transaction sent in an earlier
+// epoch may be missing changes the new one has, or have changes it does
+// not.
+//
+// The first value sent, and the first of each new epoch, is a progress
+// mark just before the position streaming starts from: every transaction
+// after it will be sent. When ctx
 // is cancelled, Stream records its position in the slot and sends a last
 // mark, so that a consumer can tell where the next Stream will start.
 func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *change.Transaction) error {
@@ -181,11 +189,18 @@ type streamer struct {
 	out     chan<- *change.Transaction
 
 	pos positions
-	// The server streamed from first, and its timeline. Positions are
-	// comparable only on the same server and timeline.
+	// The server streamed from, and its timeline. Positions are comparable
+	// only on the same server and timeline.
 	systemID string
 	timeline int32
 	streamed bool // whether streaming has started on any connection
+	// breaks counts the times streaming started over, which is part of the
+	// epoch. A process starts from zero again, so the epoch of one history
+	// may then differ, which costs clients a fresh start; it never lets
+	// one resume across a break, as on one server and timeline positions
+	// only move on, and a history begins past every position before it.
+	breaks int
+	epoch  uint64
 }
 
 // positions is how far streaming has got.
@@ -219,17 +234,28 @@ func (s *streamer) connect(ctx context.Context) (started bool, err error) {
 		return false, classify(conn, fmt.Errorf("identify system: %w", err))
 	}
 	var start pglogrepl.LSN
-	if !s.streamed {
+	var broken string
+	if s.streamed {
+		if start, broken, err = s.resume(ctx, conn, sys); err != nil {
+			return false, classify(conn, err)
+		}
+		if broken != "" {
+			s.logger.Warn("the database's history may have changed: streaming starts over, and so do clients",
+				"reason", broken)
+			s.breaks++
+		}
+	} else {
 		s.logger.Info("identified system",
 			"systemID", sys.SystemID, "timeline", sys.Timeline,
 			"walEnd", sys.XLogPos, "db", sys.DBName)
+	}
+	if !s.streamed || broken != "" {
 		if start, err = openSlot(ctx, s.logger, conn, s.cfg, sys.DBName); err != nil {
-			return false, err
+			return false, classify(conn, err)
 		}
 		s.systemID, s.timeline = sys.SystemID, sys.Timeline
+		s.epoch = epoch(sys.SystemID, sys.Timeline, s.breaks)
 		s.pos = positions{delivered: start}
-	} else if start, err = s.resume(ctx, conn, sys); err != nil {
-		return false, classify(conn, err)
 	}
 
 	// Plugin arguments are inserted verbatim into the START_REPLICATION
@@ -249,45 +275,54 @@ func (s *streamer) connect(ctx context.Context) (started bool, err error) {
 	}
 	s.streamed = true
 
-	return true, classify(conn, receiveLoop(ctx, s.logger, conn, &s.pos, s.cfg.StatusInterval, s.out))
+	return true, classify(conn, receiveLoop(ctx, s.logger, conn, &s.pos, s.epoch, s.cfg.StatusInterval, s.out))
 }
 
 // resume checks that streaming can continue on conn from where it got,
 // and returns the position to start from: the end of the last transaction
 // delivered. The server skips every transaction that committed before it.
-func (s *streamer) resume(ctx context.Context, conn *pgconn.PgConn, sys pglogrepl.IdentifySystemResult) (pglogrepl.LSN, error) {
-	if err := s.sameHistory(sys); err != nil {
-		return 0, err
+// If streaming cannot continue, because the history on the server may
+// differ from the one streamed, it returns why instead.
+func (s *streamer) resume(ctx context.Context, conn *pgconn.PgConn, sys pglogrepl.IdentifySystemResult) (start pglogrepl.LSN, broken string, err error) {
+	if broken := s.changedHistory(sys); broken != "" {
+		return 0, broken, nil
 	}
 	info, found, err := findReleasedSlot(ctx, s.logger, conn, s.cfg.SlotName)
 	switch {
 	case err != nil:
-		return 0, err
+		return 0, "", err
 	case !found && s.cfg.Temporary:
-		return 0, fmt.Errorf("temporary slot %q was dropped when the connection was lost: "+
-			"transactions committed since cannot be streamed", s.cfg.SlotName)
+		return 0, "the temporary slot was dropped when the connection was lost: " +
+			"transactions committed since cannot be streamed", nil
 	case !found:
-		return 0, fmt.Errorf("slot %q no longer exists: transactions committed since cannot be streamed", s.cfg.SlotName)
+		return 0, "the slot no longer exists: transactions committed since cannot be streamed", nil
 	case info.confirmed > s.pos.delivered:
-		return 0, fmt.Errorf("slot %q has moved on to %s, past the last transaction streamed, at %s: "+
-			"another process may have streamed from it", s.cfg.SlotName, info.confirmed, s.pos.delivered)
+		return 0, fmt.Sprintf("the slot has moved on to %s, past the last transaction streamed, at %s: "+
+			"another process may have streamed from it", info.confirmed, s.pos.delivered), nil
 	}
 	if err := info.check(s.cfg.SlotName, sys.DBName); err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	return s.pos.delivered, nil
+	return s.pos.delivered, "", nil
 }
 
-// sameHistory reports whether sys, the server reconnected to, is the one
-// streamed from first, on the same timeline: only then are positions on it
-// the positions streamed.
-func (s *streamer) sameHistory(sys pglogrepl.IdentifySystemResult) error {
-	if sys.SystemID != s.systemID || sys.Timeline != s.timeline {
-		return fmt.Errorf("the database's history may have changed: streaming was from server %s on timeline %d, "+
-			"and is now from server %s on timeline %d, as after a failover or a restore",
-			s.systemID, s.timeline, sys.SystemID, sys.Timeline)
+// changedHistory returns why the history on sys, the server reconnected
+// to, may differ from the one streamed, if it may: positions are the
+// positions streamed only on the same server and timeline.
+func (s *streamer) changedHistory(sys pglogrepl.IdentifySystemResult) string {
+	if sys.SystemID == s.systemID && sys.Timeline == s.timeline {
+		return ""
 	}
-	return nil
+	return fmt.Sprintf("streaming was from server %s on timeline %d, and is now from server %s on timeline %d, "+
+		"as after a failover or a restore", s.systemID, s.timeline, sys.SystemID, sys.Timeline)
+}
+
+// epoch returns the epoch of a history: streamed from server systemID on
+// timeline, after breaks times streaming started over.
+func epoch(systemID string, timeline int32, breaks int) uint64 {
+	h := fnv.New64a()
+	h.Write(fmt.Appendf(nil, "%s/%d/%d", systemID, timeline, breaks))
+	return h.Sum64()
 }
 
 // openSlot finds or creates the slot to stream from, and returns the
@@ -423,8 +458,10 @@ func (s slotInfo) check(name, database string) error {
 //
 // When ctx is cancelled, it reports its position to the server a last time
 // and sends a last mark, each within finalTimeout, and returns ctx.Err().
+//
+// Every transaction and mark it sends is of epoch.
 func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
-	pos *positions, interval time.Duration, out chan<- *change.Transaction) (err error) {
+	pos *positions, epoch uint64, interval time.Duration, out chan<- *change.Transaction) (err error) {
 
 	// received is the position up to which WAL has been read from the
 	// connection.
@@ -457,7 +494,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 		if pos.delivered == 0 || pos.delivered-1 <= pos.sent {
 			return nil
 		}
-		if err := deliver(ctx, out, &change.Transaction{LSN: change.LSN(pos.delivered - 1)}, interval,
+		if err := deliver(ctx, out, &change.Transaction{LSN: change.LSN(pos.delivered - 1), Epoch: epoch}, interval,
 			func() error { return sendStatus(ctx) }); err != nil {
 			return err
 		}
@@ -560,6 +597,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 					continue
 				}
 				if tx != nil {
+					tx.Epoch = epoch
 					if err := deliver(ctx, out, tx, interval, func() error { return sendStatus(ctx) }); err != nil {
 						return err
 					}

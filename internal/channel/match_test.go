@@ -71,16 +71,20 @@ func TestFingerprint(t *testing.T) {
 		{"a": Allowed{"b": {"x": true}}}, // a column that reads like a channel
 		{"ab": Allowed{}},
 	}
-	seen := map[string]int{}
+	seen := map[string]string{}
 	for i, r := range reqs {
-		fp := r.Fingerprint()
-		if j, ok := seen[fp]; ok {
-			t.Errorf("requests %d and %d share fingerprint %s", j, i, fp)
+		fp := r.Fingerprint(0)
+		// Nor may a request in another history share one.
+		for _, epoch := range []uint64{0, 1, 1 << 63} {
+			name := fmt.Sprintf("request %d in epoch %d", i, epoch)
+			if other, ok := seen[r.Fingerprint(epoch)]; ok {
+				t.Errorf("%s and %s share fingerprint %s", other, name, r.Fingerprint(epoch))
+			}
+			seen[r.Fingerprint(epoch)] = name
 		}
-		seen[fp] = i
 		// Map order varies from run to run; the fingerprint must not.
 		for range 20 {
-			if again := r.Fingerprint(); again != fp {
+			if again := r.Fingerprint(0); again != fp {
 				t.Fatalf("request %d: fingerprint %s, then %s", i, fp, again)
 			}
 		}

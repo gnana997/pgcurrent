@@ -10,10 +10,17 @@ import (
 )
 
 // A Value is what a hub delivers: values of a stream, such as committed
-// transactions, which reach the hub in increasing position order.
+// transactions, which reach the hub in increasing position order within
+// a history.
 type Value interface {
 	// Position is the value's position in the stream.
 	Position() uint64
+	// History identifies the history the value is part of: positions
+	// compare only within one. A value of another history than the one
+	// before begins a new history, whose positions may even go back: the
+	// hub then forgets the values it kept and ends every subscription (see
+	// Broken), since what a subscriber received may not be part of it.
+	History() uint64
 	// Progress reports whether the value only marks progress: every value
 	// at or before its position has been sent. A hub delivers and keeps
 	// no such marks, but they move its position on.
@@ -53,7 +60,8 @@ type Hub[T Value, W any] struct {
 	now     func() time.Time
 	started bool          // set by the first value
 	ready   chan struct{} // closed by the first value, or when Run returns
-	start   uint64        // every value after this position is kept
+	history uint64        // the latest value's
+	start   uint64        // every value of history after this position is kept
 	head    uint64        // the position of the latest value
 }
 
@@ -73,7 +81,9 @@ type Config struct {
 type Subscription[T any] struct {
 	id      uint64
 	c       chan T
+	history uint64
 	dropped bool // set before c is closed, so read once it is
+	broken  bool // likewise
 	stopped bool // set when the hub stops, before c is closed
 }
 
@@ -87,6 +97,19 @@ func (s *Subscription[T]) C() <-chan T {
 // did not fit on its channel. It may be called once C is closed.
 func (s *Subscription[T]) Dropped() bool {
 	return s.dropped
+}
+
+// Broken reports whether s ended because a value of a new history
+// arrived: what it received may not be part of that history. It may be
+// called once C is closed.
+func (s *Subscription[T]) Broken() bool {
+	return s.broken
+}
+
+// History returns the history of the values s receives: the hub's when s
+// subscribed. A new history ends s.
+func (s *Subscription[T]) History() uint64 {
+	return s.history
 }
 
 // New returns a hub that delivers values as index decides, configured by
@@ -109,10 +132,17 @@ func New[T Value, W any](index Index[T, W], cfg Config) *Hub[T, W] {
 }
 
 // Ready returns a channel that is closed once the hub has received its
-// first value, and so has a position, or once it has stopped. Until then,
-// SubscribeAfter covers no position.
+// first value, and so has a position and a history, or once it has
+// stopped. Until then, SubscribeAfter covers no position.
 func (h *Hub[T, W]) Ready() <-chan struct{} {
 	return h.ready
+}
+
+// History returns the history of the latest value the hub received.
+func (h *Hub[T, W]) History() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.history
 }
 
 // Subscribe registers a new subscriber that wants want. If the hub has
@@ -130,17 +160,17 @@ func (h *Hub[T, W]) Subscribe(want W) *Subscription[T] {
 // an overlap.
 //
 // covered reports whether the values returned are all of those after
-// after: the hub has kept every value since then, and after is not beyond
-// its latest position. If not, the values returned are still every value
-// kept after after.
-func (h *Hub[T, W]) SubscribeAfter(want W, after uint64) (s *Subscription[T], missed []T, covered bool) {
+// after, a position in history: history is the hub's, the hub has kept
+// every value since then, and after is not beyond its latest position. If
+// not, the values returned are still every value kept after after.
+func (h *Hub[T, W]) SubscribeAfter(want W, history, after uint64) (s *Subscription[T], missed []T, covered bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s = h.subscribe(want)
 	if h.closed {
 		return s, nil, false
 	}
-	return s, h.ring.after(after), h.started && h.start <= after && after <= h.head
+	return s, h.ring.after(after), h.started && history == h.history && h.start <= after && after <= h.head
 }
 
 // Position returns the position of the latest value the hub received, if
@@ -162,7 +192,7 @@ func (h *Hub[T, W]) Position(s *Subscription[T]) (uint64, bool) {
 // subscribe is Subscribe. h.mu must be held.
 func (h *Hub[T, W]) subscribe(want W) *Subscription[T] {
 	h.nextID++
-	s := &Subscription[T]{id: h.nextID, c: make(chan T, h.buffer)}
+	s := &Subscription[T]{id: h.nextID, c: make(chan T, h.buffer), history: h.history}
 	if h.closed {
 		close(s.c)
 		return s
@@ -213,10 +243,18 @@ func (h *Hub[T, W]) Run(in <-chan T) {
 // receive keeps v and delivers it. h.mu must be held.
 func (h *Hub[T, W]) receive(v T) {
 	pos := v.Position()
-	if !h.started {
-		// Values before the first were never received.
-		h.started, h.start = true, pos
-		close(h.ready)
+	if !h.started || v.History() != h.history {
+		if h.started {
+			h.ring.clear()
+			for id, s := range h.subs {
+				s.broken = true
+				h.remove(id)
+			}
+		} else {
+			close(h.ready)
+		}
+		// Values before the history's first were never received.
+		h.started, h.history, h.start = true, v.History(), pos
 	}
 	h.head = pos
 	if v.Progress() {

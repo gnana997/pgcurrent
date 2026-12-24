@@ -26,9 +26,13 @@ func TestCheckIntegration(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	// A publication of only some of orders' columns (PostgreSQL 15+).
+	// A publication of only some of orders' columns (PostgreSQL 15+). Of
+	// inserts only: while a publication of updates or deletes leaves out
+	// part of the replica identity, PostgreSQL refuses them, and other tests
+	// change orders meanwhile.
 	narrow := fmt.Sprintf("pgcurrent_check_test_%d", time.Now().UnixNano())
-	if _, err := conn.Exec(t.Context(), "CREATE PUBLICATION "+narrow+" FOR TABLE orders (id, status)"); err != nil {
+	if _, err := conn.Exec(t.Context(),
+		"CREATE PUBLICATION "+narrow+" FOR TABLE orders (id, status) WITH (publish = 'insert')"); err != nil {
 		t.Fatalf("create publication: %v", err)
 	}
 	t.Cleanup(func() {
