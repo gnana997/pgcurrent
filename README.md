@@ -1,12 +1,17 @@
-# pgcurrent
+<p align="center">
+  <img src="docs/assets/banner.png" alt="pgcurrent: PostgreSQL changes, live in the browser" width="100%">
+</p>
 
 Stream PostgreSQL changes to browsers and services in real time over
 Server-Sent Events, built on PostgreSQL logical replication.
 
 ![Two browsers, signed in as alice and bob, each show only their own orders: an order inserted for alice appears on her page, is updated there, and moves to bob's page when it is given to him.](docs/demo.gif)
 
-> **Status:** early development. Not ready for production use; APIs and
-> configuration will change.
+> **Status:** v0.1, early. The flags, configuration and event format may
+> change before v1.0; changes are listed in each
+> [release](https://github.com/gnana997/pgcurrent/releases). Before
+> running it for real users, see the
+> [production checklist](docs/how-to/production-checklist.md).
 
 pgcurrent reads PostgreSQL's replication stream and serves it over HTTP.
 Clients subscribe to channels, each a table's chosen columns and, with a
@@ -110,3 +115,4 @@ run the tests and send changes.
 Copyright 2026 The pgcurrent Authors.
 
 pgcurrent is licensed under the [Apache License, Version 2.0](LICENSE).
+The logo uses the Lucide database icon; see [NOTICE](NOTICE).
