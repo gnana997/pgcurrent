@@ -51,6 +51,7 @@ func TestStreamIntegration(t *testing.T) {
 		errCh <- Stream(ctx, logger, Config{
 			DatabaseURL:    dsn,
 			SlotName:       slot,
+			Temporary:      true,
 			StatusInterval: time.Second,
 		}, txs)
 	}()
@@ -170,6 +171,7 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 		errCh <- Stream(ctx, slog.New(logs), Config{
 			DatabaseURL:    dsn,
 			SlotName:       slot,
+			Temporary:      true,
 			StatusInterval: time.Second,
 		}, txs)
 	}()
@@ -257,6 +259,164 @@ func TestStreamConfirmsUnpublishedWALIntegration(t *testing.T) {
 	}
 }
 
+// TestStreamResumesFromSlotIntegration checks that a permanent slot
+// outlives Stream, and that the next Stream starts where the last stopped:
+// it delivers what was committed in between, and nothing from before.
+func TestStreamResumesFromSlotIntegration(t *testing.T) {
+	dsn := testDB(t)
+	db, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	slot := fmt.Sprintf("pgcurrent_test_%d", time.Now().UnixNano())
+	t.Cleanup(func() { dropSlot(t, db, slot) })
+	item := func(name string) string { return name + "-" + slot }
+	insert := func(name string) {
+		t.Helper()
+		if _, err := db.Exec(t.Context(),
+			`INSERT INTO orders (user_id, item, amount) VALUES ('test', $1, 1)`, item(name)); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(context.Background(), `DELETE FROM orders WHERE item LIKE $1`, "%-"+slot); err != nil {
+			t.Errorf("cleanup: delete test rows: %v", err)
+		}
+	})
+
+	first := startStream(t, dsn, slot)
+	if v := first.next(t); !v.Progress() {
+		t.Fatalf("first value is transaction %d, want a progress mark", v.XID)
+	}
+	insert("before")
+	waitForInsert(t, first.txs, item("before"), 10*time.Second)
+
+	// Stopping records the position in the slot, and passes it on as a
+	// last mark, just before it.
+	first.cancel()
+	var last *change.Transaction
+	for tx := range first.txs {
+		last = tx
+	}
+	if err := <-first.err; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream returned %v, want context.Canceled", err)
+	}
+	var confirmed change.LSN
+	waitUntil(t, 5*time.Second, func() bool {
+		var text string
+		var active bool
+		err := db.QueryRow(context.Background(),
+			`SELECT confirmed_flush_lsn::text, active FROM pg_replication_slots WHERE slot_name = $1`,
+			slot).Scan(&text, &active)
+		return err == nil && !active && confirmed.UnmarshalText([]byte(text)) == nil
+	}, "slot %q is gone or still active after Stream returned", slot)
+	if last == nil || !last.Progress() || last.LSN != confirmed-1 {
+		t.Fatalf("last value %+v, want a progress mark at %s, just before the confirmed position", last, confirmed-1)
+	}
+
+	insert("between")
+
+	// A temporary slot cannot take the permanent one's name.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = Stream(ctx, slog.New(slog.DiscardHandler), Config{DatabaseURL: dsn, SlotName: slot, Temporary: true}, make(chan *change.Transaction))
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("Stream with a temporary slot of the same name returned %v, want it to exist already", err)
+	}
+
+	second := startStream(t, dsn, slot)
+	second.logs.waitFor(t, "resuming from slot", 10*time.Second)
+	if v := second.next(t); !v.Progress() || v.LSN != confirmed-1 {
+		t.Fatalf("first value %+v, want a progress mark at %s, where the last Stream stopped", v, confirmed-1)
+	}
+	// waitForInsert skips other transactions, so check that "before" is
+	// not among them.
+	for deadline := time.After(10 * time.Second); ; {
+		var tx *change.Transaction
+		select {
+		case tx = <-second.txs:
+			if tx == nil {
+				t.Fatal("Stream stopped before the row inserted between the Streams arrived")
+			}
+		case <-deadline:
+			t.Fatal("the row inserted between the Streams did not arrive within 10s")
+		}
+		if hasItem(tx, item("before")) {
+			t.Fatalf("transaction %d from before the last Stream stopped was sent again", tx.XID)
+		}
+		if hasItem(tx, item("between")) {
+			break
+		}
+	}
+
+	// Only one Stream at a time can use the slot.
+	third := startStream(t, dsn, slot)
+	select {
+	case err := <-third.err:
+		if err == nil || !strings.Contains(err.Error(), "in use by server process") {
+			t.Errorf("a second Stream on the slot returned %v, want it in use", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a second Stream on the slot did not return")
+	}
+	second.cancel()
+	waitClosed(t, second.txs, 5*time.Second)
+}
+
+// testStream is a Stream running in the background.
+type testStream struct {
+	txs    chan *change.Transaction
+	err    chan error
+	logs   *recordingHandler
+	cancel context.CancelFunc
+}
+
+// startStream starts a Stream from the permanent slot called slot. Its
+// channel is unbuffered, so that a value is delivered only once the test
+// receives it.
+func startStream(t *testing.T, dsn, slot string) *testStream {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	s := &testStream{txs: make(chan *change.Transaction), err: make(chan error, 1), logs: newRecordingHandler(), cancel: cancel}
+	go func() {
+		s.err <- Stream(ctx, slog.New(s.logs), Config{DatabaseURL: dsn, SlotName: slot, StatusInterval: time.Second}, s.txs)
+	}()
+	return s
+}
+
+// next receives the next value.
+func (s *testStream) next(t *testing.T) *change.Transaction {
+	t.Helper()
+	select {
+	case tx, ok := <-s.txs:
+		if !ok {
+			t.Fatalf("Stream stopped: %v", <-s.err)
+		}
+		return tx
+	case <-time.After(10 * time.Second):
+		t.Fatal("no value within 10s")
+		return nil
+	}
+}
+
+// dropSlot drops the slot called slot, once no process streams from it.
+func dropSlot(t *testing.T, db *pgx.Conn, slot string) {
+	t.Helper()
+	waitUntil(t, 10*time.Second, func() bool {
+		_, err := db.Exec(context.Background(),
+			`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active`, slot)
+		if err != nil {
+			return false
+		}
+		var n int
+		err = db.QueryRow(context.Background(), `SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&n)
+		return err == nil && n == 0
+	}, "cannot drop slot %q", slot)
+}
+
 // TestSessionSettingsIntegration checks that the server applies the pinned
 // settings to the replication session, where pgoutput formats values.
 func TestSessionSettingsIntegration(t *testing.T) {
@@ -306,6 +466,16 @@ func waitForInsert(t *testing.T, txs <-chan *change.Transaction, item string, ti
 			t.Fatalf("timed out after %s waiting for the insert of %q", timeout, item)
 		}
 	}
+}
+
+// hasItem reports whether tx inserts an order with the given item.
+func hasItem(tx *change.Transaction, item string) bool {
+	for _, ev := range tx.Events {
+		if ev.Op == change.Insert && ev.Table == "orders" && ev.New["item"] == item {
+			return true
+		}
+	}
+	return false
 }
 
 // waitClosed drains txs until it is closed, failing the test if that does

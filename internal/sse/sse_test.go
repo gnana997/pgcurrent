@@ -204,6 +204,9 @@ type fixtureConfig struct {
 	snapshots Snapshotter // nil: streams start with the next change
 	retain    int         // transactions the hub keeps for clients that resume
 	http2     bool        // serve over TLS with HTTP/2 instead of plain HTTP/1.1
+	// unstarted leaves the hub without a position, as when the server has
+	// just started; otherwise it starts at 0/0, so clients can connect.
+	unstarted bool
 }
 
 func newFixture(t *testing.T, heartbeat time.Duration) *fixture {
@@ -259,6 +262,9 @@ func newFixtureWith(t *testing.T, cfg fixtureConfig) *fixture {
 		f.stopHub()
 		<-hubDone
 	})
+	if !cfg.unstarted {
+		f.feed(t, &channel.Batch{})
+	}
 	return f
 }
 
@@ -268,17 +274,27 @@ func (f *fixture) stopHub() {
 }
 
 // send routes tx to the channels, as the command does, and hands the
-// result to the hub, failing the test if the hub does not take it.
+// result to the hub, returning once the hub has delivered it.
 func (f *fixture) send(t *testing.T, tx *change.Transaction) {
 	t.Helper()
 	batch := f.channels.Route(tx)
 	if batch == nil {
 		t.Fatalf("transaction %s matches no channel", tx.LSN)
 	}
-	select {
-	case f.in <- batch:
-	case <-time.After(2 * time.Second):
-		t.Fatal("hub did not take the transaction within 2s")
+	f.feed(t, batch)
+}
+
+// feed hands batch to the hub, failing the test if the hub does not take
+// it, and returns once the hub has received it: when it takes a mark at the
+// same position, which changes nothing, it is done with batch.
+func (f *fixture) feed(t *testing.T, batch *channel.Batch) {
+	t.Helper()
+	for _, b := range []*channel.Batch{batch, {LSN: batch.LSN}} {
+		select {
+		case f.in <- b:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("hub did not take the value at %s within 2s", batch.LSN)
+		}
 	}
 }
 
@@ -286,11 +302,7 @@ func (f *fixture) send(t *testing.T, tx *change.Transaction) {
 // been sent.
 func (f *fixture) mark(t *testing.T, lsn change.LSN) {
 	t.Helper()
-	select {
-	case f.in <- &channel.Batch{LSN: lsn}:
-	case <-time.After(2 * time.Second):
-		t.Fatal("hub did not take the mark within 2s")
-	}
+	f.feed(t, &channel.Batch{LSN: lsn})
 }
 
 // stream is an open /events response, read line by line in the background
@@ -743,7 +755,16 @@ func TestHandlerEndsWhenHubStops(t *testing.T) {
 
 	f := newFixture(t, time.Minute)
 	s := f.open(t)
+	f.send(t, insert("0/100", "users"))
+	if ev := s.nextEvent(t); ev.id != "0/100:0" {
+		t.Fatalf("event %q, want the change at 0/100", ev.id)
+	}
+	f.mark(t, 0x200)
 	f.stopHub()
+	// Its last position, from which it can resume on the next server.
+	if ev := s.nextEvent(t); ev.id != "0/200" || ev.name != "" {
+		t.Errorf("event %q with ID %q, want only the ID 0/200", ev.name, ev.id)
+	}
 	s.wantEnd(t)
 }
 

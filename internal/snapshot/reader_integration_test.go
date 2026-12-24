@@ -79,7 +79,7 @@ channels:
 	streamDone := make(chan error, 1)
 	go func() {
 		streamDone <- replication.Stream(ctx, slog.New(slog.DiscardHandler), replication.Config{
-			DatabaseURL: dsn, SlotName: name, Publication: name,
+			DatabaseURL: dsn, SlotName: name, Publication: name, Temporary: true,
 		}, txs)
 	}()
 	t.Cleanup(func() {

@@ -111,6 +111,17 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			return
 		}
 
+		header := w.Header()
+		header.Set("Content-Type", "text/event-stream")
+		header.Set("Cache-Control", "no-cache")
+		header.Set("X-Accel-Buffering", "no") // stop nginx from buffering the stream
+		// A GET route also serves HEAD, whose response has no body: the
+		// headers are the whole answer.
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel() // stops the snapshot, if it is still being read
 		// rc reaches features of the underlying connection that the
@@ -120,6 +131,16 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 			log: log, hub: h, channels: channels, snapshots: snapshots,
 			req: req, names: slices.Sorted(maps.Keys(req)), fingerprint: req.Fingerprint(),
 			limit: limit, heartbeat: heartbeat, w: w, rc: rc, ctx: ctx,
+		}
+
+		// Until the hub has a position, as when the server has just
+		// started, it cannot tell what a reconnecting client missed, and a
+		// snapshot read now could miss transactions committed before the
+		// hub's first.
+		select {
+		case <-h.Ready():
+		case <-ctx.Done():
+			return
 		}
 
 		// A client that reconnects sends the ID of the last event it
@@ -135,20 +156,11 @@ func handler(logger *slog.Logger, h *hub.Hub[*channel.Batch, channel.Request], c
 		log.Debug("client connected", "clients", h.Len(), "channels", len(req), "resumed", resumed)
 		defer log.Debug("client disconnected")
 
-		header := w.Header()
-		header.Set("Content-Type", "text/event-stream")
-		header.Set("Cache-Control", "no-cache")
-		header.Set("X-Accel-Buffering", "no") // stop nginx from buffering the stream
 		w.WriteHeader(http.StatusOK)
 		// Send the headers now: the client's EventSource reports the stream
 		// open without waiting for the first transaction.
 		if err := rc.Flush(); err != nil {
 			log.Warn("response cannot be streamed", "err", err)
-			return
-		}
-		// A GET route also serves HEAD, whose response has no body: the
-		// headers are the whole answer.
-		if r.Method == http.MethodHead {
 			return
 		}
 

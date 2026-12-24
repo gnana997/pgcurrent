@@ -74,7 +74,8 @@ pgcurrent -config pgcurrent.yaml [flags]
 | `-db`     | `$PGCURRENT_DB`, or the development database | PostgreSQL connection URL |
 | `-publication` | `pgcurrent` | publication selecting the tables to stream |
 | `-addr`   | `$PGCURRENT_ADDR`, or `127.0.0.1:8080` | address to serve HTTP on |
-| `-slot`   | `pgcurrent` | name of the temporary replication slot; must be unique per running instance |
+| `-slot`   | `pgcurrent` | name of the [replication slot](#the-replication-slot), created if it does not exist; one running instance per slot |
+| `-temporary-slot` | off | use a temporary slot, dropped when pgcurrent stops: changes made while it is stopped are not delivered |
 | `-snapshot-conns` | `4` | most database connections reading new clients' [first rows](#the-first-rows) at once |
 | `-resume-transactions` | `10000` | most recent transactions kept for clients that [reconnect](#reconnecting); `0` makes every reconnecting client start over |
 | `-resume-window` | `5m` | longest a transaction is kept for clients that reconnect; `0` for no limit |
@@ -364,6 +365,12 @@ pgcurrent keeps the latest `-resume-transactions` transactions, for at most
 filter values as before; a new token whose claims allow other values
 starts over.
 
+Clients also resume across a restart of pgcurrent: when it stops, it sends
+each client the ID of its final position, and when it starts again, it
+continues from that position in the [replication slot](#the-replication-slot),
+so a client that reconnects receives what was committed in between. Clients
+that connect while pgcurrent is starting wait until it is streaming.
+
 Events carry an ID only once the client's rows are exactly those of a place
 in the stream. Changes sent while a snapshot is being caught up with have
 none, and a client that reconnects then starts over. When a client receives
@@ -489,10 +496,6 @@ built-in `pgoutput` plugin and a publication (`pgcurrent` by default). It
 receives committed changes in commit order and reports its progress back to
 the server so that WAL can be recycled.
 
-The replication slot is temporary: the server drops it when pgcurrent
-disconnects, and each run starts from the current end of WAL. Changes made
-while pgcurrent is not running are not delivered.
-
 A transaction's position is confirmed to the server only once pgcurrent has
 passed the transaction on. Writes to tables outside the publication produce
 no output, but their WAL is still confirmed, so it does not accumulate on the
@@ -522,6 +525,30 @@ pgcurrent sets `DateStyle`, `IntervalStyle`, `TimeZone` and
 reading first rows, so values do not depend on server, database or role
 defaults, and a row reads the same in a snapshot as in a change. Other
 sessions are not affected.
+
+### The replication slot
+
+pgcurrent streams from a replication slot (`pgcurrent` by default), which
+it creates on its first run. The slot records how far pgcurrent got: when
+pgcurrent stops, it records its final position, and when it starts again,
+it continues from there, so changes made while it was stopped are delivered
+too. Only one pgcurrent at a time can stream from a slot; give each
+instance its own with `-slot`.
+
+While pgcurrent is stopped, PostgreSQL keeps all WAL written since, so that
+pgcurrent can catch up. Set `max_slot_wal_keep_size` to bound it: past that
+size, PostgreSQL invalidates the slot to free the disk, and pgcurrent
+refuses to start until it is dropped. When you stop using pgcurrent, or
+change its `-slot`, drop the slot it no longer uses, or it keeps WAL
+forever:
+
+```sql
+SELECT pg_drop_replication_slot('pgcurrent');
+```
+
+With `-temporary-slot`, the slot is dropped when pgcurrent stops, and each
+run starts from the present: it never keeps WAL while pgcurrent is stopped,
+but clients start over after a restart.
 
 ## License
 

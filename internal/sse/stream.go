@@ -300,7 +300,10 @@ func (s *stream) run(expired <-chan time.Time) {
 			case s.sub.Dropped():
 				ok = s.catchUp()
 			default:
-				return // the hub stopped
+				// The hub stopped. The client may resume from its last
+				// position, from this server's successor.
+				s.progress()
+				return
 			}
 		case <-s.ticker.C:
 			ok = s.progress() && s.send(func(w io.Writer) error {

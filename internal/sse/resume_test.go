@@ -117,6 +117,29 @@ func fingerprintOf(t *testing.T, f *fixture, channels string) string {
 	return req.Fingerprint()
 }
 
+// TestHandlerResumesWhenHubStarts checks that a client that reconnects to a
+// hub without a position yet, as when the server has just started, waits
+// for it, and resumes if it can.
+func TestHandlerResumesWhenHubStarts(t *testing.T) {
+	t.Parallel()
+
+	f := newFixtureWith(t, fixtureConfig{heartbeat: time.Minute, retain: 100, unstarted: true})
+	fp := fingerprintOf(t, f, "orders")
+	opened := make(chan *clientStream)
+	go func() { opened <- f.openFrom(t, "orders", "0/100."+fp) }()
+	select {
+	case <-opened:
+		t.Fatal("stream opened before the hub had a position")
+	case <-time.After(100 * time.Millisecond):
+	}
+	f.mark(t, 0x100) // where the new server starts: after the client's position
+	s := <-opened
+	f.send(t, insertID(0x200, "orders", "1"))
+	if got, want := s.events(t, 1), []string{"0/200:0 insert orders/1"}; !slices.Equal(got, want) {
+		t.Fatalf("events %q, want %q, without resets", got, want)
+	}
+}
+
 // TestHandlerResumePartial checks that a client that received only part
 // of a transaction gets the rest of it.
 func TestHandlerResumePartial(t *testing.T) {

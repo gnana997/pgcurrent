@@ -287,3 +287,37 @@ func TestConfirmedAfterKeepalive(t *testing.T) {
 		})
 	}
 }
+
+func TestSlotInfoCheck(t *testing.T) {
+	t.Parallel()
+
+	usable := slotInfo{slotType: "logical", plugin: "pgoutput", database: "app", confirmed: 0x100, walStatus: "reserved"}
+	tests := []struct {
+		name    string
+		change  func(*slotInfo)
+		wantErr string
+	}{
+		{name: "usable", change: func(*slotInfo) {}},
+		{name: "extended WAL", change: func(s *slotInfo) { s.walStatus = "extended" }},
+		{name: "unreserved WAL", change: func(s *slotInfo) { s.walStatus = "unreserved" }},
+		{name: "physical", change: func(s *slotInfo) { s.slotType, s.plugin = "physical", "" }, wantErr: "not a logical slot for pgoutput"},
+		{name: "other plugin", change: func(s *slotInfo) { s.plugin = "wal2json" }, wantErr: "not a logical slot for pgoutput"},
+		{name: "other database", change: func(s *slotInfo) { s.database = "other" }, wantErr: `for database "other", not "app"`},
+		{name: "in use", change: func(s *slotInfo) { s.activePID = 42 }, wantErr: "in use by server process 42"},
+		{name: "invalidated", change: func(s *slotInfo) { s.walStatus = "lost" }, wantErr: "SELECT pg_drop_replication_slot('pgcurrent')"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			info := usable
+			tt.change(&info)
+			err := info.check("pgcurrent", "app")
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatalf("check: %v", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Fatalf("check = %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}

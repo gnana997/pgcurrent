@@ -72,6 +72,7 @@ func TestCutMatchesStream(t *testing.T) {
 		streamDone <- replication.Stream(ctx, slog.New(slog.DiscardHandler), replication.Config{
 			DatabaseURL: dsn,
 			SlotName:    name,
+			Temporary:   true,
 			Publication: name,
 		}, txs)
 	}()

@@ -81,6 +81,74 @@ func TestPosition(t *testing.T) {
 	position(0, false, "once dropped")
 }
 
+// TestPositionAfterStop checks that once the hub stops, the subscribers it
+// closed still learn its last position, once they have taken every value:
+// each can tell its client where it got to.
+func TestPositionAfterStop(t *testing.T) {
+	t.Parallel()
+
+	h, _ := newRetainingHub(3, 0)
+	taken, waiting, gone := h.Subscribe(struct{}{}), h.Subscribe(struct{}{}), h.Subscribe(struct{}{})
+	feed(h, txn(11))
+	<-taken.C()
+	<-gone.C()
+	h.Unsubscribe(gone)
+	feed(h, mark(20))
+	stopped := make(chan *change.Transaction)
+	close(stopped)
+	h.Run(stopped)
+
+	for _, tc := range []struct {
+		name   string
+		s      *Subscription[*change.Transaction]
+		want   uint64
+		wantOK bool
+	}{
+		{"taken every value", taken, 20, true},
+		{"with a value waiting", waiting, 0, false},
+		{"unsubscribed before", gone, 0, false},
+	} {
+		if pos, ok := h.Position(tc.s); pos != tc.want || ok != tc.wantOK {
+			t.Errorf("%s: Position = %d, %t; want %d, %t", tc.name, pos, ok, tc.want, tc.wantOK)
+		}
+	}
+	<-waiting.C()
+	if pos, ok := h.Position(waiting); pos != 20 || !ok {
+		t.Errorf("once the value is taken: Position = %d, %t; want 20, true", pos, ok)
+	}
+}
+
+func TestReady(t *testing.T) {
+	t.Parallel()
+
+	ready := func(h *Hub[*change.Transaction, struct{}]) bool {
+		select {
+		case <-h.Ready():
+			return true
+		default:
+			return false
+		}
+	}
+	h, _ := newRetainingHub(3, 0)
+	if ready(h) {
+		t.Error("ready before any value")
+	}
+	feed(h, mark(10))
+	if !ready(h) {
+		t.Error("not ready after the first value")
+	}
+	feed(h, mark(20)) // the channel is closed once only
+
+	// A hub that stops before any value is ready too: nothing will come.
+	h, _ = newRetainingHub(3, 0)
+	stopped := make(chan *change.Transaction)
+	close(stopped)
+	h.Run(stopped)
+	if !ready(h) {
+		t.Error("not ready once stopped")
+	}
+}
+
 func TestSubscribeAfter(t *testing.T) {
 	t.Parallel()
 

@@ -340,10 +340,11 @@ func TestRunIntegration(t *testing.T) {
 	prefix := fmt.Sprintf("run-test-%d-", suffix)
 	cleanupRows(t, dsn, prefix)
 	addr, stop := startRun(t, options{
-		dbURL:       dsn,
-		publication: "pgcurrent",
-		slot:        fmt.Sprintf("pgcurrent_run_test_%d", suffix),
-		config:      writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
+		dbURL:         dsn,
+		publication:   "pgcurrent",
+		slot:          fmt.Sprintf("pgcurrent_run_test_%d", suffix),
+		temporarySlot: true,
+		config:        writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
 	})
 
 	data := openEvents(t, "http://"+addr+"/events", nil)
@@ -391,9 +392,10 @@ func TestRunAuthIntegration(t *testing.T) {
 
 	const secret = "a-test-secret-of-at-least-32-bytes"
 	addr, stop := startRun(t, options{
-		dbURL:       dsn,
-		publication: table,
-		slot:        fmt.Sprintf("pgcurrent_auth_test_%d", suffix),
+		dbURL:         dsn,
+		publication:   table,
+		slot:          fmt.Sprintf("pgcurrent_auth_test_%d", suffix),
+		temporarySlot: true,
 		config: writeConfig(t, "auth:\n  jwt:\n    hs256_secret_env: TEST_SECRET\n"+
 			"channels:\n  mine:\n    table: "+table+"\n    columns: [id, owner]\n    filter:\n      owner: { claim: sub }\n"),
 		getenv: func(name string) string {
@@ -701,9 +703,10 @@ func TestServeHTTPS(t *testing.T) {
 			ForceAttemptHTTP2: tc.http2,
 		}
 		defer transport.CloseIdleConnections()
-		resp, err := (&http.Client{Transport: transport, Timeout: 2 * time.Second}).Get(url)
+		// HEAD: without a database, a stream would wait for replication.
+		resp, err := (&http.Client{Transport: transport, Timeout: 2 * time.Second}).Head(url)
 		if err != nil {
-			t.Fatalf("%s: GET %s: %v", tc.name, url, err)
+			t.Fatalf("%s: HEAD %s: %v", tc.name, url, err)
 		}
 		_ = resp.Body.Close()
 		if resp.ProtoMajor != tc.wantProto {
@@ -778,11 +781,12 @@ func TestServeIntegration(t *testing.T) {
 	served := make(chan error, 1)
 	go func() {
 		served <- serve(ctx, slog.New(slog.DiscardHandler), ln, nil, options{
-			channels:    channels,
-			dbURL:       dsn,
-			publication: publication,
-			slot:        fmt.Sprintf("pgcurrent_test_%d", suffix),
-			stdout:      &stdout,
+			channels:      channels,
+			dbURL:         dsn,
+			publication:   publication,
+			slot:          fmt.Sprintf("pgcurrent_test_%d", suffix),
+			temporarySlot: true,
+			stdout:        &stdout,
 		})
 	}()
 
@@ -818,5 +822,158 @@ func TestServeIntegration(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), `"status"`) {
 		t.Errorf("stdout contains status, which the test's publication leaves out:\n%s", stdout.String())
+	}
+}
+
+// TestRunResumesAfterRestartIntegration checks that, with its permanent
+// slot, a restarted pgcurrent resumes where it stopped: a client that
+// reconnects with its last event ID receives what was committed while
+// pgcurrent was stopped, without starting over.
+func TestRunResumesAfterRestartIntegration(t *testing.T) {
+	dsn := os.Getenv("PGCURRENT_TEST_DB")
+	if dsn == "" {
+		t.Skip("PGCURRENT_TEST_DB not set; skipping integration test")
+	}
+	db, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	suffix := time.Now().UnixNano()
+	prefix := fmt.Sprintf("restart-test-%d-", suffix)
+	slot := fmt.Sprintf("pgcurrent_restart_test_%d", suffix)
+	// Cleanups run in reverse order: the slot is dropped, then the rows
+	// deleted, after run has stopped.
+	cleanupRows(t, dsn, prefix)
+	t.Cleanup(func() {
+		ctx := context.Background()
+		defer func() { _ = db.Close(ctx) }()
+		for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(100 * time.Millisecond) {
+			var n int
+			if err := db.QueryRow(ctx, `SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&n); err == nil && n == 0 {
+				return
+			}
+			_, _ = db.Exec(ctx, `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active`, slot)
+		}
+		t.Errorf("cannot drop slot %q", slot)
+	})
+	insert := func(item string) {
+		t.Helper()
+		if _, err := db.Exec(t.Context(), `INSERT INTO orders (user_id, item, amount) VALUES ('test', $1, 1)`, prefix+item); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	opts := options{
+		dbURL:       dsn,
+		publication: "pgcurrent",
+		slot:        slot,
+		config:      writeConfig(t, "channels:\n  orders:\n    table: orders\n    columns: [id, item]\n"),
+	}
+
+	addr, stop := startRun(t, opts)
+	c := openClient(t, "http://"+addr+"/events", "")
+	c.waitFor(t, "event: snapshot-end")
+	insert("before")
+	c.waitFor(t, prefix+"before")
+	stop()
+	c.waitEnd(t)
+	if c.lastID == "" {
+		t.Fatal("no event ID when the stream ended")
+	}
+
+	insert("between")
+	addr, stop = startRun(t, opts)
+	defer stop()
+	c = openClient(t, "http://"+addr+"/events", c.lastID)
+	// No reset or snapshot comes first: the client resumes.
+	if line := c.waitFor(t, prefix); !strings.Contains(line, prefix+"between") {
+		t.Errorf("first row %s, want the one inserted while pgcurrent was stopped", line)
+	}
+	if len(c.events) != 1 || c.events[0] != "insert" {
+		t.Errorf("events %q, want only the insert", c.events)
+	}
+}
+
+// sseClient reads an event stream as EventSource does, keeping the last
+// event ID.
+type sseClient struct {
+	lines  <-chan string
+	lastID string
+	events []string // the names of the events received
+}
+
+// openClient connects to the stream at url, with Last-Event-ID lastID if
+// it is not empty.
+func openClient(t *testing.T, url, lastID string) *sseClient {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		r := bufio.NewReader(resp.Body)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			lines <- strings.TrimSuffix(line, "\n")
+		}
+	}()
+	return &sseClient{lines: lines, lastID: lastID}
+}
+
+// waitFor reads lines until one contains s, and returns it.
+func (c *sseClient) waitFor(t *testing.T, s string) string {
+	t.Helper()
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case line, ok := <-c.lines:
+			if !ok {
+				t.Fatalf("stream ended before a line with %q", s)
+			}
+			c.read(line)
+			if strings.Contains(line, s) {
+				return line
+			}
+		case <-deadline:
+			t.Fatalf("no line with %q within 15s", s)
+		}
+	}
+}
+
+// waitEnd reads lines until the stream ends.
+func (c *sseClient) waitEnd(t *testing.T) {
+	t.Helper()
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case line, ok := <-c.lines:
+			if !ok {
+				return
+			}
+			c.read(line)
+		case <-deadline:
+			t.Fatal("stream still open after 15s")
+		}
+	}
+}
+
+func (c *sseClient) read(line string) {
+	if id, ok := strings.CutPrefix(line, "id:"); ok {
+		c.lastID = strings.TrimPrefix(id, " ")
+	}
+	if name, ok := strings.CutPrefix(line, "event: "); ok {
+		c.events = append(c.events, name)
 	}
 }

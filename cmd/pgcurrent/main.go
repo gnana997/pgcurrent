@@ -71,7 +71,8 @@ func main() {
 		"PEM private key file for -tls-cert")
 	flag.StringVar(&opts.config, "config", os.Getenv("PGCURRENT_CONFIG"), "YAML file defining the channels clients can subscribe to (required)")
 	flag.StringVar(&opts.publication, "publication", "pgcurrent", "publication selecting the tables to stream")
-	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the temporary replication slot")
+	flag.StringVar(&opts.slot, "slot", "pgcurrent", "name of the replication slot, created if it does not exist")
+	flag.BoolVar(&opts.temporarySlot, "temporary-slot", false, "use a temporary replication slot, dropped when pgcurrent stops")
 	flag.IntVar(&opts.snapshotConns, "snapshot-conns", defaultSnapshotConns, "most database connections reading new clients' first rows at once")
 	flag.IntVar(&opts.resumeTransactions, "resume-transactions", defaultResumeTransactions,
 		"most recent transactions kept for clients that reconnect, which then receive only what they missed; 0 to make them start over")
@@ -117,6 +118,10 @@ type options struct {
 	config      string // channel configuration file, loaded by run into channels
 	publication string
 	slot        string
+	// temporarySlot streams from a temporary slot: changes made while
+	// pgcurrent is not running are not delivered, and the slot never
+	// retains WAL.
+	temporarySlot bool
 	// snapshotConns is the most connections reading snapshots at once:
 	// clients beyond that wait their turn, so many connecting together
 	// cannot overload the database. Zero means defaultSnapshotConns.
@@ -296,7 +301,12 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 	streamErr := make(chan error, 1)
 	go func() {
 		streamErr <- replication.Stream(ctx, logger,
-			replication.Config{DatabaseURL: opts.dbURL, Publication: opts.publication, SlotName: opts.slot}, txs)
+			replication.Config{
+				DatabaseURL: opts.dbURL,
+				Publication: opts.publication,
+				SlotName:    opts.slot,
+				Temporary:   opts.temporarySlot,
+			}, txs)
 	}()
 
 	var enc *json.Encoder

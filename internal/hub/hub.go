@@ -51,9 +51,10 @@ type Hub[T Value, W any] struct {
 
 	ring    *ring[T]
 	now     func() time.Time
-	started bool   // set by the first value
-	start   uint64 // every value after this position is kept
-	head    uint64 // the position of the latest value
+	started bool          // set by the first value
+	ready   chan struct{} // closed by the first value, or when Run returns
+	start   uint64        // every value after this position is kept
+	head    uint64        // the position of the latest value
 }
 
 // Config configures a hub.
@@ -73,6 +74,7 @@ type Subscription[T any] struct {
 	id      uint64
 	c       chan T
 	dropped bool // set before c is closed, so read once it is
+	stopped bool // set when the hub stops, before c is closed
 }
 
 // C returns the channel values arrive on. It is closed when the subscriber
@@ -102,7 +104,15 @@ func New[T Value, W any](index Index[T, W], cfg Config) *Hub[T, W] {
 		buffer: cfg.Buffer,
 		ring:   newRing[T](cfg.Retain, cfg.RetainFor),
 		now:    time.Now,
+		ready:  make(chan struct{}),
 	}
+}
+
+// Ready returns a channel that is closed once the hub has received its
+// first value, and so has a position, or once it has stopped. Until then,
+// SubscribeAfter covers no position.
+func (h *Hub[T, W]) Ready() <-chan struct{} {
+	return h.ready
 }
 
 // Subscribe registers a new subscriber that wants want. If the hub has
@@ -136,11 +146,14 @@ func (h *Hub[T, W]) SubscribeAfter(want W, after uint64) (s *Subscription[T], mi
 // Position returns the position of the latest value the hub received, if
 // s has taken every value sent to it: s then has every value for it at or
 // before that position. It returns false if the hub has received none, if
-// values wait on s's channel, or if s was dropped.
+// values wait on s's channel, or if s was dropped or unsubscribed. Once the
+// hub stops, it still answers for the subscriptions it closed, with the
+// last position it received.
 func (h *Hub[T, W]) Position(s *Subscription[T]) (uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ok := h.subs[s.id]; !ok || len(s.c) > 0 || !h.started {
+	_, subscribed := h.subs[s.id]
+	if !subscribed && !s.stopped || len(s.c) > 0 || !h.started {
 		return 0, false
 	}
 	return h.head, true
@@ -188,7 +201,11 @@ func (h *Hub[T, W]) Run(in <-chan T) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.closed = true
-	for id := range h.subs {
+	if !h.started {
+		close(h.ready)
+	}
+	for id, s := range h.subs {
+		s.stopped = true
 		h.remove(id)
 	}
 }
@@ -199,6 +216,7 @@ func (h *Hub[T, W]) receive(v T) {
 	if !h.started {
 		// Values before the first were never received.
 		h.started, h.start = true, pos
+		close(h.ready)
 	}
 	h.head = pos
 	if v.Progress() {

@@ -3,12 +3,13 @@
 //
 // A replication connection goes through three phases:
 //
-//  1. Setup: IDENTIFY_SYSTEM, CREATE_REPLICATION_SLOT and START_REPLICATION,
-//     each a normal request/response exchange.
+//  1. Setup: IDENTIFY_SYSTEM, finding or creating the replication slot, and
+//     START_REPLICATION, each a normal request/response exchange.
 //  2. Streaming: after START_REPLICATION the connection is in COPY BOTH mode.
 //     The server pushes WAL data and keepalives; the client periodically
 //     reports its position with standby status updates.
-//  3. Shutdown: closing the connection drops the temporary slot.
+//  3. Shutdown: a final status update records the position in the slot,
+//     and closing the connection releases it (or drops a temporary one).
 package replication
 
 import (
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +30,10 @@ import (
 // outputPlugin is the logical decoding plugin shipped with PostgreSQL 10+.
 const outputPlugin = "pgoutput"
 
+// finalTimeout bounds the final status update and progress mark sent when
+// streaming stops.
+const finalTimeout = 2 * time.Second
+
 // slotNameRe matches valid replication slot names: lower-case letters,
 // digits and underscores, at most 63 bytes (NAMEDATALEN - 1).
 var slotNameRe = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
@@ -38,8 +44,17 @@ type Config struct {
 	// replication=database is added automatically.
 	DatabaseURL string
 
-	// SlotName is the replication slot to create. Default "pgcurrent".
+	// SlotName is the replication slot to stream from. It is created if it
+	// does not exist; if it does, streaming resumes from the position it
+	// last confirmed, so that transactions committed while no one streamed
+	// from it are delivered too. Only one process can stream from a slot at
+	// a time. Default "pgcurrent".
 	SlotName string
+
+	// Temporary creates a temporary slot, which the server drops when the
+	// connection closes: streaming starts from the present, and the slot
+	// never retains WAL while no one streams from it.
+	Temporary bool
 
 	// Publication selects the tables to stream. Default "pgcurrent".
 	Publication string
@@ -73,11 +88,16 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// Stream opens a replication connection, starts streaming from the current
-// end of WAL and sends each committed transaction to out. When the consumer
+// Stream opens a replication connection, starts streaming from the slot's
+// position and sends each committed transaction to out. When the consumer
 // is not ready, Stream waits and the server retains the WAL in the meantime.
 // Stream closes out when it returns. It returns ctx.Err() when ctx is
 // cancelled, or the first error encountered.
+//
+// The first value sent is a progress mark just before the position
+// streaming starts from: every transaction after it will be sent. When ctx
+// is cancelled, Stream records its position in the slot and sends a last
+// mark, so that a consumer can tell where the next Stream will start.
 func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *change.Transaction) error {
 	// Stream is the only sender on out, so it closes it, on every return
 	// path. A consumer ranging over out stops once Stream has returned.
@@ -114,19 +134,14 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 		"systemID", sys.SystemID, "timeline", sys.Timeline,
 		"walEnd", sys.XLogPos, "db", sys.DBName)
 
-	// A temporary slot is dropped automatically when the connection closes,
-	// so it can never retain WAL after the process exits.
-	slot, err := pglogrepl.CreateReplicationSlot(ctx, conn, cfg.SlotName, outputPlugin,
-		pglogrepl.CreateReplicationSlotOptions{Temporary: true})
+	start, err := openSlot(ctx, logger, conn, cfg, sys.DBName)
 	if err != nil {
-		return fmt.Errorf("create slot %q: %w", cfg.SlotName, err)
+		return err
 	}
-	logger.Info("created temporary slot",
-		"slot", slot.SlotName, "consistentPoint", slot.ConsistentPoint)
 
 	// Plugin arguments are inserted verbatim into the START_REPLICATION
 	// command, e.g. (proto_version '1', publication_names 'pgcurrent').
-	err = pglogrepl.StartReplication(ctx, conn, cfg.SlotName, sys.XLogPos,
+	err = pglogrepl.StartReplication(ctx, conn, cfg.SlotName, start,
 		pglogrepl.StartReplicationOptions{PluginArgs: []string{
 			"proto_version '1'",
 			"publication_names " + quoteLiteral(cfg.Publication),
@@ -134,9 +149,105 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 	if err != nil {
 		return fmt.Errorf("start replication: %w", err)
 	}
-	logger.Info("streaming started", "from", sys.XLogPos)
+	logger.Info("streaming started", "from", start)
 
-	return receiveLoop(ctx, logger, conn, sys.XLogPos, cfg.StatusInterval, out)
+	return receiveLoop(ctx, logger, conn, start, cfg.StatusInterval, out)
+}
+
+// openSlot finds or creates the slot to stream from, and returns the
+// position to start from: for an existing slot, the position it confirmed
+// last; for a new one, the point from which it has every transaction.
+func openSlot(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn, cfg Config, database string) (pglogrepl.LSN, error) {
+	if !cfg.Temporary {
+		info, found, err := findSlot(ctx, conn, cfg.SlotName)
+		if err != nil {
+			return 0, err
+		}
+		if found {
+			if err := info.check(cfg.SlotName, database); err != nil {
+				return 0, err
+			}
+			// Requesting an earlier position would make no difference: the
+			// server starts from the confirmed one, and decodes only the
+			// transactions that commit after it.
+			logger.Info("resuming from slot", "slot", cfg.SlotName, "confirmed", info.confirmed)
+			return info.confirmed, nil
+		}
+	}
+
+	slot, err := pglogrepl.CreateReplicationSlot(ctx, conn, cfg.SlotName, outputPlugin,
+		pglogrepl.CreateReplicationSlotOptions{Temporary: cfg.Temporary})
+	if err != nil {
+		return 0, fmt.Errorf("create slot %q: %w", cfg.SlotName, err)
+	}
+	start, err := pglogrepl.ParseLSN(slot.ConsistentPoint)
+	if err != nil {
+		return 0, fmt.Errorf("create slot %q: consistent point: %w", cfg.SlotName, err)
+	}
+	logger.Info("created slot", "slot", slot.SlotName, "temporary", cfg.Temporary, "consistentPoint", start)
+	return start, nil
+}
+
+// slotInfo describes an existing replication slot, as pg_replication_slots
+// shows it.
+type slotInfo struct {
+	slotType  string // "logical" or "physical"
+	plugin    string
+	database  string
+	activePID int           // the process streaming from it, or 0
+	confirmed pglogrepl.LSN // confirmed_flush_lsn
+	walStatus string        // "lost" once the server removed WAL it needed
+}
+
+// findSlot looks up the slot called name. Replication connections accept
+// simple queries, so this needs no other connection.
+func findSlot(ctx context.Context, conn *pgconn.PgConn, name string) (slotInfo, bool, error) {
+	results, err := conn.Exec(ctx, `SELECT slot_type, plugin, database, active_pid, confirmed_flush_lsn, wal_status
+		FROM pg_replication_slots WHERE slot_name = `+quoteLiteral(name)).ReadAll()
+	if err != nil {
+		return slotInfo{}, false, fmt.Errorf("look up slot %q: %w", name, err)
+	}
+	if len(results) != 1 || len(results[0].Rows) == 0 {
+		return slotInfo{}, false, nil
+	}
+	// Values arrive as text, and NULL as nil, which string makes "".
+	row := results[0].Rows[0]
+	info := slotInfo{
+		slotType:  string(row[0]),
+		plugin:    string(row[1]),
+		database:  string(row[2]),
+		walStatus: string(row[5]),
+	}
+	if row[3] != nil {
+		if info.activePID, err = strconv.Atoi(string(row[3])); err != nil {
+			return slotInfo{}, false, fmt.Errorf("look up slot %q: active_pid: %w", name, err)
+		}
+	}
+	if row[4] != nil {
+		if info.confirmed, err = pglogrepl.ParseLSN(string(row[4])); err != nil {
+			return slotInfo{}, false, fmt.Errorf("look up slot %q: confirmed_flush_lsn: %w", name, err)
+		}
+	}
+	return info, true, nil
+}
+
+// check reports why the slot called name cannot be streamed from on
+// database, if it cannot.
+func (s slotInfo) check(name, database string) error {
+	switch {
+	case s.slotType != "logical" || s.plugin != outputPlugin:
+		return fmt.Errorf("slot %q is a %s slot for %q, not a logical slot for %s: use another slot name",
+			name, s.slotType, s.plugin, outputPlugin)
+	case s.database != database:
+		return fmt.Errorf("slot %q is for database %q, not %q: use another slot name", name, s.database, database)
+	case s.activePID != 0:
+		return fmt.Errorf("slot %q is in use by server process %d: only one process can stream from a slot", name, s.activePID)
+	case s.walStatus == "lost":
+		return fmt.Errorf("slot %q was invalidated, because the server removed WAL it needed "+
+			"(see max_slot_wal_keep_size): drop it with SELECT pg_drop_replication_slot(%s) to start again from the present",
+			name, quoteLiteral(name))
+	}
+	return nil
 }
 
 // receiveLoop reads messages until ctx is cancelled or an error occurs, and
@@ -148,8 +259,11 @@ func Stream(ctx context.Context, logger *slog.Logger, cfg Config, out chan<- *ch
 // database can take longer than wal_sender_timeout. Each receive therefore
 // waits at most until the next status update is due; a timeout is not an
 // error, it just gives the loop a chance to report its position.
+//
+// When ctx is cancelled, it reports its position to the server a last time
+// and sends a last mark, each within finalTimeout, and returns ctx.Err().
 func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
-	startLSN pglogrepl.LSN, interval time.Duration, out chan<- *change.Transaction) error {
+	startLSN pglogrepl.LSN, interval time.Duration, out chan<- *change.Transaction) (err error) {
 
 	// received is the position up to which WAL has been read from the
 	// connection. delivered is the end of the last transaction handed to the
@@ -162,7 +276,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	// sendStatus reports both positions to the server. It is a closure, so
 	// it always sees the current values of received and delivered, including
 	// when deliver calls it while waiting for the consumer.
-	sendStatus := func() error {
+	sendStatus := func(ctx context.Context) error {
 		err := pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
 			WALWritePosition: received,
 			WALFlushPosition: delivered, // what logical replication treats as confirmed
@@ -180,20 +294,46 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 	var sent pglogrepl.LSN
 	// markProgress sends a mark if delivered has moved past sent: every
 	// transaction whose commit record is before delivered has been sent.
-	markProgress := func() error {
+	markProgress := func(ctx context.Context) error {
 		if delivered == 0 || delivered-1 <= sent {
 			return nil
 		}
+		if err := deliver(ctx, out, &change.Transaction{LSN: change.LSN(delivered - 1)}, interval,
+			func() error { return sendStatus(ctx) }); err != nil {
+			return err
+		}
 		sent = delivered - 1
-		return deliver(ctx, out, &change.Transaction{LSN: change.LSN(sent)}, interval, sendStatus)
+		return nil
 	}
-	if err := markProgress(); err != nil {
+
+	// A named result lets this deferred function replace what the loop
+	// returns.
+	defer func() {
+		if ctx.Err() == nil {
+			return
+		}
+		// ctx is done, so these use a context of their own. The status
+		// update records the position in the slot, where the next Stream
+		// starts; the mark tells the consumer every transaction before
+		// that position has been sent.
+		final, cancel := context.WithTimeout(context.Background(), finalTimeout)
+		defer cancel()
+		if err := sendStatus(final); err != nil {
+			logger.Warn("cannot report the final position", "err", err)
+		}
+		if err := markProgress(final); err != nil {
+			logger.Debug("cannot send the final progress mark", "err", err)
+		}
+		err = ctx.Err()
+	}()
+
+	if err := markProgress(ctx); err != nil {
 		return err
 	}
 
 	for {
 		if !time.Now().Before(nextStatusDeadline) {
-			if err := sendStatus(); err != nil {
+			if err := sendStatus(ctx); err != nil {
 				return err
 			}
 		}
@@ -229,7 +369,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				logger.Debug("keepalive", "serverWALEnd", ka.ServerWALEnd, "replyRequested", ka.ReplyRequested)
 				delivered = confirmedAfterKeepalive(delivered, ka.ServerWALEnd, asm.inTransaction())
 				received = max(received, delivered)
-				if err := markProgress(); err != nil {
+				if err := markProgress(ctx); err != nil {
 					return err
 				}
 				if ka.ReplyRequested {
@@ -249,7 +389,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 					return err
 				}
 				if tx != nil {
-					if err := deliver(ctx, out, tx, interval, sendStatus); err != nil {
+					if err := deliver(ctx, out, tx, interval, func() error { return sendStatus(ctx) }); err != nil {
 						return err
 					}
 					sent = pglogrepl.LSN(tx.LSN)
@@ -259,7 +399,7 @@ func receiveLoop(ctx context.Context, logger *slog.Logger, conn *pgconn.PgConn,
 				if end != 0 {
 					delivered = end
 					if tx == nil {
-						if err := markProgress(); err != nil {
+						if err := markProgress(ctx); err != nil {
 							return err
 						}
 					}

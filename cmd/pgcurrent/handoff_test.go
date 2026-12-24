@@ -173,9 +173,10 @@ channels:
 	go func() {
 		logger := slog.New(slog.NewTextHandler(&h.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		served <- serve(ctx, logger, ln, nil, options{
-			dbURL:       dsn,
-			publication: h.table,
-			slot:        h.table,
+			dbURL:         dsn,
+			publication:   h.table,
+			slot:          h.table,
+			temporarySlot: true,
 			// Few, so that clients that reconnect both resume and, once
 			// what they missed is no longer kept, start over.
 			resumeTransactions: 2,
