@@ -1,6 +1,10 @@
-# Development database for pgcurrent.
-#   make db-up     start Postgres (seed.sql runs on first start only)
-#   make db-reset  wipe the data volume and re-seed
+# pgcurrent with a development database.
+#   docker compose up  start Postgres, then pgcurrent, with its demo page on
+#                      http://localhost:8080/ (make token prints a sign-in link)
+#   make db-up         start Postgres only, for make run and the tests
+#   make db-reset      wipe the data volume and re-seed
+# pgcurrent here and make run both use port 8080 and the slot "pgcurrent",
+# so only one of them can run at a time: docker compose stop pgcurrent.
 # POSTGRES_VERSION selects the major version (default 17). For 18 and later,
 # also set POSTGRES_DATA_MOUNT=/var/lib/postgresql: those images refuse the
 # older data mount path.
@@ -36,6 +40,26 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  pgcurrent:
+    build: .
+    container_name: pgcurrent
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGCURRENT_DB: postgres://pgcurrent:pgcurrent@postgres:5432/app?sslmode=disable
+      PGCURRENT_CONFIG: /etc/pgcurrent/pgcurrent.yaml
+      # The secret development tokens are signed with (make token). For
+      # development only: never use it anywhere else.
+      PGCURRENT_JWT_SECRET: ${PGCURRENT_JWT_SECRET:-pgcurrent-development-secret-not-for-production}
+    volumes:
+      - ./pgcurrent.yaml:/etc/pgcurrent/pgcurrent.yaml:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    # pgcurrent exits if its database connection fails, for example while
+    # Postgres restarts; it resumes from its slot when started again.
+    restart: unless-stopped
 
 volumes:
   pgdata:

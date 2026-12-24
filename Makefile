@@ -1,14 +1,14 @@
 .PHONY: db-up db-down db-reset psql run token build test test-integration handoff-test bench lint changes
 
 db-up:            ## start Postgres and wait until healthy
-	docker compose up -d --wait
+	docker compose up -d --wait postgres
 
-db-down:          ## stop Postgres (keeps data)
+db-down:          ## stop Postgres, and pgcurrent if started (keeps data)
 	docker compose down
 
 db-reset:         ## wipe data and re-run db/seed.sql
 	docker compose down -v
-	docker compose up -d --wait
+	docker compose up -d --wait postgres
 
 psql:             ## open psql as the admin user
 	docker compose exec postgres psql -U postgres -d app

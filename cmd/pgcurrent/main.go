@@ -296,7 +296,7 @@ func serve(ctx context.Context, logger *slog.Logger, ln net.Listener, tlsConfig 
 			serveErr <- srv.Serve(ln)
 		}
 	}()
-	base := scheme + "://" + ln.Addr().String()
+	base := baseURL(scheme, ln.Addr())
 	logger.Info("serving events", "url", base+"/events", "channels", opts.channels.Names(),
 		"authenticated", opts.authenticate != nil)
 	if opts.demo {
@@ -379,6 +379,20 @@ loop:
 	default:
 		return err
 	}
+}
+
+// baseURL returns the URL at which a server listening on addr can be
+// reached from the same machine: one listening on every interface is
+// reached at localhost.
+func baseURL(scheme string, addr net.Addr) string {
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return scheme + "://" + addr.String()
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		host = "localhost"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
 }
 
 func envOr(key, fallback string) string {

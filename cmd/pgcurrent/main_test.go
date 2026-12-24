@@ -87,6 +87,26 @@ func silentDB(t *testing.T) string {
 	return "postgres://pgcurrent@" + db.Addr().String() + "/app?sslmode=disable"
 }
 
+func TestBaseURL(t *testing.T) {
+	for _, tt := range []struct {
+		scheme, addr, want string
+	}{
+		{"http", "127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"http", "[::]:8080", "http://localhost:8080"},    // every interface, as in a container
+		{"http", "0.0.0.0:8080", "http://localhost:8080"}, // every IPv4 interface
+		{"https", "[::1]:8443", "https://[::1]:8443"},
+		{"http", "192.0.2.7:80", "http://192.0.2.7:80"},
+	} {
+		addr, err := net.ResolveTCPAddr("tcp", tt.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := baseURL(tt.scheme, addr); got != tt.want {
+			t.Errorf("baseURL(%q, %s) = %q, want %q", tt.scheme, tt.addr, got, tt.want)
+		}
+	}
+}
+
 func TestServeDemoPage(t *testing.T) {
 	t.Parallel()
 
