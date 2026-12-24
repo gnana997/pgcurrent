@@ -1,6 +1,6 @@
 module github.com/gnana997/pgcurrent/scripts/demogif
 
-go 1.26.12
+go 1.26.0
 
 require (
 	github.com/chromedp/cdproto v0.162.6
